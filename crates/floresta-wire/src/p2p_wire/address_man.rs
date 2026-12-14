@@ -1416,13 +1416,26 @@ pub mod dns_proxy {
             .into();
 
         // We will perform two queries in sequence: type=1 (A) and type=28 (AAAA).
-        let mut all_ips = Vec::new();
-        for record_type in [1u8, 28u8] {
-            let mut ips = query(&agent, host, record_type)?;
-            all_ips.append(&mut ips);
-        }
+        let ipv4 = query(&agent, host, 1);
+        let ipv6 = query(&agent, host, 28);
+        merge_answers(ipv4, ipv6)
+    }
 
-        Ok(all_ips)
+    /// Joins the answers of both queries, and only fails if we got no address at all because of
+    /// an error. Over Tor one of them failing is common, and the other's addresses are still good.
+    pub(super) fn merge_answers<E>(
+        ipv4: Result<Vec<IpAddr>, E>,
+        ipv6: Result<Vec<IpAddr>, E>,
+    ) -> Result<Vec<IpAddr>, E> {
+        match (ipv4, ipv6) {
+            (Ok(mut ips), Ok(more)) => {
+                ips.extend(more);
+                Ok(ips)
+            }
+            (Ok(ips), Err(e)) | (Err(e), Ok(ips)) if ips.is_empty() => Err(e),
+            (Ok(ips), Err(_)) | (Err(_), Ok(ips)) => Ok(ips),
+            (Err(e), Err(_)) => Err(e),
+        }
     }
 
     // Helper function that performs a single DoH query for the given record_type.
@@ -1640,6 +1653,27 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_one_failed_dns_query_keeps_the_other_answers() {
+        use super::dns_proxy::merge_answers;
+
+        let v4: IpAddr = "8.8.8.8".parse().unwrap();
+        let v6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
+
+        assert_eq!(
+            merge_answers::<&str>(Ok(vec![v4]), Ok(vec![v6])),
+            Ok(vec![v4, v6])
+        );
+        assert_eq!(merge_answers(Ok(vec![v4]), Err("v6")), Ok(vec![v4]));
+        assert_eq!(merge_answers(Err("v4"), Ok(vec![v6])), Ok(vec![v6]));
+        assert_eq!(merge_answers::<&str>(Ok(vec![]), Ok(vec![])), Ok(vec![]));
+
+        // With no address to show, report the error
+        assert_eq!(merge_answers(Ok(vec![]), Err("v6")), Err("v6"));
+        assert_eq!(merge_answers(Err("v4"), Ok(vec![])), Err("v4"));
+        assert_eq!(merge_answers(Err("v4"), Err("v6")), Err("v4"));
     }
 
     #[test]
