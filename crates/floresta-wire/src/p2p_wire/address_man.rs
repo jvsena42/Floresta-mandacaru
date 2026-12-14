@@ -230,6 +230,16 @@ impl FromStr for LocalAddress {
 }
 
 impl LocalAddress {
+    /// Creates an address we haven't tried yet from an IP and a port
+    fn from_ip(ip: IpAddr, port: u16) -> Self {
+        let address = match ip {
+            IpAddr::V4(ip) => AddrV2::Ipv4(ip),
+            IpAddr::V6(ip) => AddrV2::Ipv6(ip),
+        };
+
+        BitcoinSocketAddr::new(address, port).into()
+    }
+
     pub fn new(
         address: BitcoinSocketAddr,
         last_connected: u64,
@@ -724,14 +734,9 @@ impl AddressMan {
             info!("Fetched {} peer addresses from DNS host: {host}", ips.len());
         }
 
-        let mut addresses = Vec::new();
-        for ip in ips {
-            if let Ok(ip) = format!("{ip}:{default_port}").parse::<LocalAddress>() {
-                addresses.push(ip);
-            }
-        }
-
-        addresses
+        ips.into_iter()
+            .map(|ip| LocalAddress::from_ip(ip, default_port))
+            .collect()
     }
 
     pub fn get_seeds_from_dns(
@@ -1602,6 +1607,18 @@ mod test {
         let _ = load_addresses_from_json("./seeds/mainnet_seeds.json").unwrap();
         let _ = load_addresses_from_json("./seeds/testnet_seeds.json").unwrap();
         let _ = load_addresses_from_json("./seeds/regtest_seeds.json").unwrap();
+    }
+
+    #[test]
+    fn test_address_from_ip() {
+        for ip in ["8.8.8.8", "2001:4860:4860::8888"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            let address = LocalAddress::from_ip(ip, 8333);
+
+            assert_eq!(address.get_net_address(), Some(ip));
+            assert_eq!(address.get_port(), 8333);
+            assert_eq!(address.state, AddressState::NeverTried);
+        }
     }
 
     #[test]
