@@ -1357,9 +1357,10 @@ pub mod dns_proxy {
         host: &str,
         proxy_addr: SocketAddr,
     ) -> Result<Vec<IpAddr>, ureq::Error> {
-        // Note: ureq does not implement "socks5h://", so this will resolve "dns.google" locally,
-        // but the Bitcoin DNS query remains encrypted. Only Google can see the query contents.
-        let proxy = Proxy::new(&format!("socks5://{proxy_addr}"))?;
+        // "socks5h" hands the "dns.google" hostname to the proxy, while "socks5" would resolve it
+        // with the system resolver. That would tell the resolver we are doing this lookup, and it
+        // breaks when the resolver returns addresses only it can route (e.g. Orbot's VPN mode).
+        let proxy = Proxy::new(&format!("socks5h://{proxy_addr}"))?;
 
         let crypto = Arc::new(crypto::ring::default_provider());
         let tls_config = TlsConfig::builder()
@@ -1390,7 +1391,7 @@ pub mod dns_proxy {
         // https://developers.google.com/speed/public-dns/docs/secure-transports
         let url = format!("https://dns.google/resolve?name={host}&type={record_type}");
 
-        // Send a GET over HTTPS. The proxy will only see Google's address and the TLS handshake.
+        // Send a GET over HTTPS. The proxy will only see Google's hostname and the TLS handshake.
         let mut response = agent.get(&url).call()?;
         let dns_response: DnsResponse = response.body_mut().read_json()?;
 
@@ -1412,7 +1413,12 @@ pub mod dns_proxy {
 mod test {
     use std::fs::File;
     use std::io::Read;
+    use std::io::Write;
     use std::io::{self};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use bitcoin::Network;
     use bitcoin::p2p::ServiceFlags;
@@ -1653,6 +1659,63 @@ mod test {
         for address in signet_address {
             assert!(address.is_routable(), "{address:?}");
         }
+    }
+
+    /// The proxy must receive the DoH server's hostname, as receiving an IP address would mean we
+    /// asked the system resolver for it. Once connected, we must start a TLS session through it.
+    #[test]
+    fn test_doh_lookup_through_the_proxy() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel();
+
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+
+            // Greeting: version 5, one method, no authentication
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+
+            // CONNECT: version, command, reserved, address type (3 is a domain name)
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            assert_eq!(header, [5, 1, 0, 3], "expected a domain name CONNECT");
+
+            let mut len = [0; 1];
+            stream.read_exact(&mut len).unwrap();
+            let mut host = vec![0; len[0] as usize];
+            stream.read_exact(&mut host).unwrap();
+            let mut port = [0; 2];
+            stream.read_exact(&mut port).unwrap();
+
+            // Report success, the first byte that follows is the TLS record type
+            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let mut record_type = [0; 1];
+            stream.read_exact(&mut record_type).unwrap();
+
+            let host = String::from_utf8(host).unwrap();
+            sender
+                .send((host, u16::from_be_bytes(port), record_type[0]))
+                .unwrap();
+        });
+
+        let lookup =
+            thread::spawn(move || dns_proxy::lookup_host_via_proxy("seed.example.com", proxy_addr));
+
+        // 22 is a TLS handshake. An assertion failing in the proxy drops the sender, and a lookup
+        // that never reaches the proxy times out.
+        let seen = receiver
+            .recv_timeout(TIMEOUT)
+            .expect("the proxy did not get a valid request");
+        assert_eq!(seen, ("dns.google".to_string(), 443, 22));
+
+        // The proxy hangs up without answering
+        assert!(lookup.join().unwrap().is_err());
     }
 
     fn get_addresses_and_random_times() -> Vec<LocalAddress> {
