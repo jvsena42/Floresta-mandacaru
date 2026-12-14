@@ -124,6 +124,9 @@ pub struct ChainSelector {
 
     /// Consecutive stall checks in which peers only sent headers we already had.
     stalls_with_only_known_batches: u32,
+
+    /// Since when we have had at least one peer, while waiting for more in `CreatingConnections`.
+    waiting_for_peers_since: Option<Instant>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -182,7 +185,21 @@ impl ChainSelector {
     /// Stall checks in a row with only known headers coming in after which we take it
     /// that our peers have nothing past our tip, like an empty `headers`.
     const MAX_STALLS_WITH_ONLY_KNOWN_BATCHES: u32 = 3;
+
+    /// How long we wait for all our outbound peers before starting with fewer. Over Tor or a
+    /// bad network we may never have them all at once. Counted from our first peer, so a network
+    /// that takes long to come up doesn't make us start with the first few that answer.
+    const MAX_WAIT_FOR_ALL_PEERS: Duration = Duration::from_secs(60);
+
+    /// The fewest peers we start with after `MAX_WAIT_FOR_ALL_PEERS`. More than one, so a
+    /// single peer can't choose the chain we follow.
+    const MIN_PEERS_AFTER_WAIT: usize = 3;
 }
+
+const _: () = assert!(
+    ChainSelector::MIN_PEERS_AFTER_WAIT > 1
+        && ChainSelector::MIN_PEERS_AFTER_WAIT <= ChainSelector::MAX_OUTGOING_PEERS
+);
 
 impl NodeContext for ChainSelector {
     const REQUEST_TIMEOUT: u64 = 10; // Detect stalled IBD peers quickly so we re-issue to a fresh fast peer
@@ -1084,6 +1101,9 @@ where
     }
 
     /// Whether we have enough peers to start downloading headers
+    ///
+    /// We want all our outbound peers, but settle for fewer if that takes too long. We keep
+    /// looking for the others during the download.
     fn can_start_headers_sync(&self) -> bool {
         let connected_peers = self.connected_peers();
         if self.network == Network::Regtest && connected_peers >= 1 {
@@ -1094,7 +1114,17 @@ where
             return connected_peers >= 1;
         }
 
-        connected_peers >= ChainSelector::MAX_OUTGOING_PEERS
+        let waited_enough = self
+            .context
+            .waiting_for_peers_since
+            .is_some_and(|since| since.elapsed() >= ChainSelector::MAX_WAIT_FOR_ALL_PEERS);
+
+        let needed = match waited_enough {
+            true => ChainSelector::MIN_PEERS_AFTER_WAIT,
+            false => ChainSelector::MAX_OUTGOING_PEERS,
+        };
+
+        connected_peers >= needed
     }
 
     /// Re-requests headers when the download made no progress for `REQUEST_TIMEOUT`, or
@@ -1194,8 +1224,20 @@ where
         }
 
         if self.context.state == ChainSelectorState::CreatingConnections {
+            if self.connected_peers() == 0 {
+                self.context.waiting_for_peers_since = None;
+            } else {
+                self.context
+                    .waiting_for_peers_since
+                    .get_or_insert_with(Instant::now);
+            }
+
             // If we have enough peers, try to download headers
             if self.can_start_headers_sync() {
+                info!(
+                    "Downloading headers with {} connected peers",
+                    self.connected_peers()
+                );
                 try_and_log!(self.request_headers(self.chain.get_best_block()?.1));
                 self.context.state = ChainSelectorState::DownloadingHeaders;
             }
@@ -1427,6 +1469,85 @@ mod tests {
             roots: Vec::new(),
             leaves: 0,
         }
+    }
+
+    /// A node waiting for peers, with `peers` of them connected
+    fn node_waiting_for_peers(peers: usize) -> TestNode {
+        let peer = PeerData::new(signet_headers(), signet_blocks(), signet_roots());
+        let datadir = format!("./tmp-db/{}.chain_selector_ctx", rand::random::<u32>());
+        let args = SetupNodeArgs::new(
+            vec![peer; peers],
+            false,
+            Network::Signet,
+            datadir,
+            KNOWN_HEADERS,
+        );
+        let mut node = setup_node::<ChainSelector>(args);
+        // With fixed peers (`--connect`) one is always enough
+        node.fixed_peers.clear();
+        for peer in node.peers.values_mut() {
+            peer.message_times.add(1.0);
+        }
+        node
+    }
+
+    #[tokio::test]
+    async fn headers_sync_starts_with_fewer_peers_only_after_waiting() {
+        let waited = Instant::now() - ChainSelector::MAX_WAIT_FOR_ALL_PEERS;
+        let min = ChainSelector::MIN_PEERS_AFTER_WAIT;
+        let max = ChainSelector::MAX_OUTGOING_PEERS;
+
+        for (peers, since, expected) in [
+            (max, None, true),
+            (max - 1, None, false),
+            (max - 1, Some(Instant::now()), false),
+            (min, Some(waited), true),
+            (min - 1, Some(waited), false),
+        ] {
+            let mut node = node_waiting_for_peers(peers);
+            node.context.waiting_for_peers_since = since;
+            assert_eq!(node.can_start_headers_sync(), expected, "{peers} {since:?}");
+        }
+
+        // Peers that haven't finished the handshake don't count
+        let mut node = node_waiting_for_peers(min);
+        node.context.waiting_for_peers_since = Some(waited);
+        node.peers.get_mut(&0).unwrap().state = PeerStatus::Awaiting;
+        assert!(!node.can_start_headers_sync());
+    }
+
+    #[tokio::test]
+    async fn maintenance_starts_the_headers_sync_once_the_wait_is_over() {
+        let mut node = node_waiting_for_peers(ChainSelector::MIN_PEERS_AFTER_WAIT);
+        // Don't dial anyone in this test
+        node.last_connection = Instant::now();
+        node.last_feeler = Instant::now();
+        node.inflight.clear();
+
+        // The time without any peer doesn't count
+        let waited = Instant::now() - ChainSelector::MAX_WAIT_FOR_ALL_PEERS;
+        node.context.waiting_for_peers_since = Some(waited);
+        for peer in node.peers.values_mut() {
+            peer.state = PeerStatus::Awaiting;
+        }
+        node.maintenance_tick().await.unwrap();
+        assert_eq!(node.context.waiting_for_peers_since, None);
+
+        for peer in node.peers.values_mut() {
+            peer.state = PeerStatus::Ready;
+        }
+        node.maintenance_tick().await.unwrap();
+        assert_eq!(node.context.state, ChainSelectorState::CreatingConnections);
+        let since = node.context.waiting_for_peers_since.unwrap();
+
+        // The wait isn't restarted on every tick
+        node.maintenance_tick().await.unwrap();
+        assert_eq!(node.context.waiting_for_peers_since, Some(since));
+
+        node.context.waiting_for_peers_since = Some(waited);
+        node.maintenance_tick().await.unwrap();
+        assert_eq!(node.context.state, ChainSelectorState::DownloadingHeaders);
+        assert!(node.inflight.contains_key(&InflightRequests::Headers));
     }
 
     #[tokio::test]
