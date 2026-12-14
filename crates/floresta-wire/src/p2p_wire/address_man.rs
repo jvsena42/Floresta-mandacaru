@@ -342,6 +342,18 @@ impl LocalAddress {
         }
     }
 
+    /// Returns whether this is an ipv4 address in 240.0.0.0/4, reserved by RFC 1112
+    ///
+    /// VPNs such as Orbot answer DNS queries with made-up addresses from this range, and map them
+    /// back to the hostname when we connect. They work while that VPN session lasts, and mean
+    /// nothing to other nodes or after it ends.
+    pub(crate) const fn is_vpn_made_up(&self) -> bool {
+        match self.address.as_addrv2() {
+            AddrV2::Ipv4(ip) => ip.octets()[0] >= 240,
+            _ => false,
+        }
+    }
+
     /// Returns whether an ipv4 address is publicly routable
     const fn is_routable_ipv4(ip: &Ipv4Addr) -> bool {
         // Code taken from bitcoinfuzz commit: 7619d400bbd8078b8dc51d077c900f0b54f9cfcf/
@@ -477,7 +489,21 @@ impl AddressMan {
     }
 
     /// Add a new address to our list of known address
+    ///
+    /// Addresses made up by a VPN are ignored, see [`Self::push_dns_seed_addresses`].
     pub fn push_addresses(&mut self, addresses: &[LocalAddress]) {
+        self.push_addresses_inner(addresses.iter().filter(|address| !address.is_vpn_made_up()));
+    }
+
+    /// Like [`Self::push_addresses`], for addresses that our DNS resolver has just returned
+    ///
+    /// Behind a VPN that makes up addresses, those are the only ones the resolver returns, and we
+    /// can connect to them. They are never saved to disk or sent to other peers.
+    pub fn push_dns_seed_addresses(&mut self, addresses: &[LocalAddress]) {
+        self.push_addresses_inner(addresses.iter());
+    }
+
+    fn push_addresses_inner<'a>(&mut self, addresses: impl Iterator<Item = &'a LocalAddress>) {
         for address in addresses {
             let id = address.id;
             // don't add addresses that don't have the minimum required services
@@ -658,6 +684,10 @@ impl AddressMan {
             .iter()
             .filter_map(|id| {
                 let address = self.addresses.get(id)?;
+                if address.is_vpn_made_up() {
+                    return None;
+                }
+
                 Some((
                     address.address.as_addrv2().clone(),
                     address.last_connected,
@@ -855,6 +885,7 @@ impl AddressMan {
         let peers: Vec<_> = self
             .addresses
             .values()
+            .filter(|address| !address.is_vpn_made_up())
             .cloned()
             .map(Into::<DiskLocalAddress>::into)
             .collect::<Vec<_>>();
@@ -922,6 +953,7 @@ impl AddressMan {
                 .into_iter()
                 .map(Into::<LocalAddress>::into)
                 .filter(|anchor| self.is_net_reachable(anchor))
+                .filter(|anchor| !anchor.is_vpn_made_up())
                 .collect::<Vec<_>>())
         });
 
@@ -1357,9 +1389,10 @@ pub mod dns_proxy {
         host: &str,
         proxy_addr: SocketAddr,
     ) -> Result<Vec<IpAddr>, ureq::Error> {
-        // Note: ureq does not implement "socks5h://", so this will resolve "dns.google" locally,
-        // but the Bitcoin DNS query remains encrypted. Only Google can see the query contents.
-        let proxy = Proxy::new(&format!("socks5://{proxy_addr}"))?;
+        // "socks5h" hands the "dns.google" hostname to the proxy, while "socks5" would resolve it
+        // with the system resolver. That would tell the resolver we are doing this lookup, and it
+        // breaks when the resolver returns addresses only it can route (e.g. Orbot's VPN mode).
+        let proxy = Proxy::new(&format!("socks5h://{proxy_addr}"))?;
 
         let crypto = Arc::new(crypto::ring::default_provider());
         let tls_config = TlsConfig::builder()
@@ -1390,7 +1423,7 @@ pub mod dns_proxy {
         // https://developers.google.com/speed/public-dns/docs/secure-transports
         let url = format!("https://dns.google/resolve?name={host}&type={record_type}");
 
-        // Send a GET over HTTPS. The proxy will only see Google's address and the TLS handshake.
+        // Send a GET over HTTPS. The proxy will only see Google's hostname and the TLS handshake.
         let mut response = agent.get(&url).call()?;
         let dns_response: DnsResponse = response.body_mut().read_json()?;
 
@@ -1412,7 +1445,12 @@ pub mod dns_proxy {
 mod test {
     use std::fs::File;
     use std::io::Read;
+    use std::io::Write;
     use std::io::{self};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use bitcoin::Network;
     use bitcoin::p2p::ServiceFlags;
@@ -1653,6 +1691,127 @@ mod test {
         for address in signet_address {
             assert!(address.is_routable(), "{address:?}");
         }
+    }
+
+    /// Older versions saved the addresses made up by a VPN in `peers.json`.
+    #[test]
+    fn test_saved_vpn_addresses_are_not_loaded() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let saved = ["240.0.0.5:8333", "8.8.8.8:8333"]
+            .map(|address| {
+                let mut address = address.parse::<LocalAddress>().unwrap();
+                address.services = ServiceFlags::NETWORK_LIMITED | ServiceFlags::WITNESS;
+                address.state = AddressState::Tried(AddressMan::time_since_unix());
+                DiskLocalAddress::from(address)
+            })
+            .to_vec();
+        let json = serde_json::to_string(&saved).unwrap();
+        std::fs::write(tmpdir.path().join("peers.json"), json).unwrap();
+
+        let mut address_man = AddressMan::new(None, &ReachableNetworks::reachable(false));
+        address_man.start_addr_man(tmpdir.path());
+
+        let loaded = address_man
+            .addresses
+            .values()
+            .map(|address| address.as_bitcoin_socket_addr().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(loaded, ["8.8.8.8:8333"]);
+    }
+
+    #[test]
+    fn test_vpn_addresses_only_come_from_dns_and_stay_local() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let [made_up, real] = ["240.0.0.5:8333", "8.8.8.8:8333"].map(|address| {
+            let mut address = address.parse::<LocalAddress>().unwrap();
+            address.services = ServiceFlags::NETWORK_LIMITED | ServiceFlags::WITNESS;
+            address.state = AddressState::Tried(AddressMan::time_since_unix());
+            address
+        });
+
+        // Other peers can't make us store them
+        let mut address_man = AddressMan::new(None, &ReachableNetworks::reachable(false));
+        address_man.push_addresses(std::slice::from_ref(&made_up));
+        assert!(address_man.addresses.is_empty());
+
+        // We can connect to the ones our resolver returned
+        address_man.push_dns_seed_addresses(std::slice::from_ref(&made_up));
+        let (id, candidate) = address_man
+            .get_address_to_connect(ServiceFlags::NONE, false)
+            .unwrap();
+        assert_eq!(candidate.address, made_up.address);
+
+        // But we don't tell anyone nor save them, even after connecting
+        address_man.update_set_state(id, AddressState::Connected);
+        address_man.push_addresses(std::slice::from_ref(&real));
+        assert_eq!(address_man.addresses.len(), 2);
+
+        let sent = address_man.get_addresses_to_send();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(&sent[0].0, real.address.as_addrv2());
+
+        address_man.dump_peers(tmpdir.path()).unwrap();
+        let saved = read_to_string(tmpdir.path().join("peers.json")).unwrap();
+        let saved = serde_json::from_str::<Vec<DiskLocalAddress>>(&saved).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(LocalAddress::from(saved[0].clone()).address, real.address);
+    }
+
+    /// The proxy must receive the DoH server's hostname, as receiving an IP address would mean we
+    /// asked the system resolver for it. Once connected, we must start a TLS session through it.
+    #[test]
+    fn test_doh_lookup_through_the_proxy() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel();
+
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+
+            // Greeting: version 5, one method, no authentication
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+
+            // CONNECT: version, command, reserved, address type (3 is a domain name)
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            assert_eq!(header, [5, 1, 0, 3], "expected a domain name CONNECT");
+
+            let mut len = [0; 1];
+            stream.read_exact(&mut len).unwrap();
+            let mut host = vec![0; len[0] as usize];
+            stream.read_exact(&mut host).unwrap();
+            let mut port = [0; 2];
+            stream.read_exact(&mut port).unwrap();
+
+            // Report success, the first byte that follows is the TLS record type
+            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let mut record_type = [0; 1];
+            stream.read_exact(&mut record_type).unwrap();
+
+            let host = String::from_utf8(host).unwrap();
+            sender
+                .send((host, u16::from_be_bytes(port), record_type[0]))
+                .unwrap();
+        });
+
+        let lookup =
+            thread::spawn(move || dns_proxy::lookup_host_via_proxy("seed.example.com", proxy_addr));
+
+        // 22 is a TLS handshake. An assertion failing in the proxy drops the sender, and a lookup
+        // that never reaches the proxy times out.
+        let seen = receiver
+            .recv_timeout(TIMEOUT)
+            .expect("the proxy did not get a valid request");
+        assert_eq!(seen, ("dns.google".to_string(), 443, 22));
+
+        // The proxy hangs up without answering
+        assert!(lookup.join().unwrap().is_err());
     }
 
     fn get_addresses_and_random_times() -> Vec<LocalAddress> {
@@ -2096,6 +2255,21 @@ mod test {
         assert_eq!(anchors.len(), 2);
 
         std::fs::remove_dir_all(&datadir).unwrap();
+    }
+
+    #[test]
+    fn test_vpn_anchors_are_not_returned() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let saved = ["240.0.0.5:8333", "192.168.1.14:8333", "12.146.182.45:8333"]
+            .map(|address| address.parse::<LocalAddress>().unwrap());
+        AddressMan::dump_utreexo_peers(tmpdir.path(), &saved).unwrap();
+
+        let anchors = AddressMan::new(None, &ReachableNetworks::reachable(false))
+            .start_addr_man(tmpdir.path())
+            .iter()
+            .map(|anchor| anchor.as_bitcoin_socket_addr().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(anchors, ["192.168.1.14:8333", "12.146.182.45:8333"]);
     }
 
     #[test]

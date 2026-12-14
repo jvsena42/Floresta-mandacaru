@@ -543,7 +543,7 @@ where
             }
 
             NodeNotification::DnsSeedAddresses(addresses) => {
-                self.address_man.push_addresses(&addresses);
+                self.address_man.push_dns_seed_addresses(&addresses);
             }
 
             NodeNotification::FromPeer(peer, notification, time) => {

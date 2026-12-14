@@ -31,7 +31,7 @@ serde_json = { workspace = true }
 bitcoin_hashes = { version = "=0.20.0" }
 tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
-ureq = { version = "=3.3.0", features = ["socks-proxy", "json", "rustls-no-provider"], default-features = false }
+ureq = { version = "=3.3.0", features = ["socks-proxy", "json", "rustls-no-provider", "rustls-webpki-roots"], default-features = false }
 
 # Local dependencies
 floresta-chain = { workspace = true, features = ["flat-chainstore"] }

@@ -1246,7 +1246,7 @@ where
             if let Ok(Some(message)) = timeout(Duration::from_secs(60), self.node_rx.recv()).await {
                 match message {
                     NodeNotification::DnsSeedAddresses(addresses) => {
-                        self.address_man.push_addresses(&addresses);
+                        self.address_man.push_dns_seed_addresses(&addresses);
                     }
 
                     NodeNotification::FromPeer(peer, message, _) => {
@@ -1309,7 +1309,7 @@ where
             }
 
             NodeNotification::DnsSeedAddresses(addresses) => {
-                self.address_man.push_addresses(&addresses);
+                self.address_man.push_dns_seed_addresses(&addresses);
             }
 
             msg @ NodeNotification::FromWorker { .. } => {

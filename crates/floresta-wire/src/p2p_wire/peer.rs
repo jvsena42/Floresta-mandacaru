@@ -914,8 +914,11 @@ pub(super) mod peer_utils {
         let fake_socket = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 38332);
         let sender_address = Address::new(&fake_socket, services);
 
-        // The remote peer's `Address`.
-        let peer_addr = peer_address.get_socket_addr().unwrap_or(fake_socket);
+        // The remote peer's `Address`. One made up by our VPN isn't theirs, so don't reveal it.
+        let peer_addr = peer_address
+            .get_socket_addr()
+            .filter(|_| !peer_address.is_vpn_made_up())
+            .unwrap_or(fake_socket);
         let receiver_address = Address::new(&peer_addr, peer_address.get_services());
 
         // Generate a per-message nonce.
@@ -1148,6 +1151,24 @@ mod tests {
         // Prevents those channels from being dropped, so we don't get a `Channel` error
         drop(node_receiver);
         drop(node_sender);
+    }
+
+    #[test]
+    fn test_version_message_hides_vpn_addresses() {
+        for (peer, receiver) in [
+            ("8.8.8.8:8333", "8.8.8.8:8333"),
+            ("240.0.0.5:8333", "127.0.0.1:38332"),
+        ] {
+            let address = peer.parse::<LocalAddress>().unwrap();
+            let version = peer_utils::build_version_message("/test/".into(), 0, &address);
+            let NetworkMessage::Version(version) = version else {
+                panic!("expected a version message");
+            };
+            assert_eq!(
+                version.receiver.socket_addr().unwrap().to_string(),
+                receiver
+            );
+        }
     }
 
     #[tokio::test]

@@ -460,9 +460,13 @@ where
                 addresses.len()
             );
 
-            node_sender
+            // The node may have stopped during the lookups, which can take minutes over a proxy
+            if node_sender
                 .send(NodeNotification::DnsSeedAddresses(addresses))
-                .unwrap();
+                .is_err()
+            {
+                debug!("The node stopped before the DNS seed lookups were done");
+            }
         });
 
         Ok(())

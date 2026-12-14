@@ -698,8 +698,20 @@ mod tests {
         let p3 = make_peer("127.0.0.4:8333", PeerStatus::Ready, ServiceFlags::NETWORK);
         node.peers.insert(3, p3);
 
+        // 5. Peer 4: Ready Utreexo peer, at an address made up by a VPN -> Should be ignored
+        let p4 = make_peer(
+            "240.0.0.5:8333",
+            PeerStatus::Ready,
+            service_flags::UTREEXO.into(),
+        );
+        node.peers.insert(4, p4);
+
         // Execute save_utreexo_peers on the node
         node.save_utreexo_peers().unwrap();
+
+        // Loading also ignores made up addresses, so check the file itself
+        let anchors = std::fs::read_to_string(tempdir.path().join("anchors.json")).unwrap();
+        assert!(!anchors.contains("240.0.0.5"), "{anchors}");
 
         // Read anchors.json back using start_addr_man
         let loaded_anchors = node.address_man.start_addr_man(tempdir.path());
@@ -715,5 +727,10 @@ mod tests {
                 .get_services()
                 .has(service_flags::UTREEXO.into())
         );
+
+        // With only made up addresses to save, the anchors we have are kept
+        node.peers.remove(&0);
+        node.save_utreexo_peers().unwrap();
+        assert_eq!(node.address_man.start_addr_man(tempdir.path()).len(), 1);
     }
 }
