@@ -1610,6 +1610,36 @@ mod test {
     }
 
     #[test]
+    fn test_fixed_peers_are_from_their_network() {
+        const NETWORKS: [Network; 5] = [
+            Network::Bitcoin,
+            Network::Signet,
+            Network::Testnet,
+            Network::Testnet4,
+            Network::Regtest,
+        ];
+
+        for network in NETWORKS {
+            let seeds: Vec<DiskLocalAddress> =
+                serde_json::from_str(AddressMan::get_net_seeds(network)).unwrap();
+            assert!(!seeds.is_empty());
+
+            let other_ports: Vec<u16> = NETWORKS
+                .into_iter()
+                .filter(|other| *other != network)
+                .map(BitcoinSocketAddr::default_p2p_port)
+                .collect();
+
+            for seed in seeds {
+                assert!(
+                    !other_ports.contains(&seed.port),
+                    "{network} has a seed for another network: {seed:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_address_from_ip() {
         for ip in ["8.8.8.8", "2001:4860:4860::8888"] {
             let ip: IpAddr = ip.parse().unwrap();
