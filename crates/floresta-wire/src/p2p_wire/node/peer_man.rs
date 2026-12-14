@@ -997,6 +997,9 @@ where
     /// Disconnects unresponsive peers without banning them and retries their requests.
     /// Manual peers keep their connection when requests time out.
     /// Address timeouts only disconnect feeler peers.
+    ///
+    /// Requests whose peer is already gone are retried right away: nobody will answer them, and
+    /// while they are inflight we don't ask another peer for the same thing.
     pub(crate) fn check_for_timeout(&mut self) -> Result<(), WireError> {
         let now = Instant::now();
 
@@ -1022,7 +1025,10 @@ where
         let timed_out: Vec<_> = self
             .inflight
             .iter()
-            .filter_map(|(req, (_, time))| timed_out_fn(req, time))
+            .filter_map(|(req, (peer, time))| {
+                let is_orphaned = !self.peers.contains_key(peer);
+                timed_out_fn(req, time).or_else(|| is_orphaned.then(|| req.clone()))
+            })
             .collect();
 
         let mut retry_error = None;
@@ -1033,15 +1039,18 @@ where
 
             // This request was timed out when collected, but an earlier iteration
             // disconnecting the same peer may have retried it. So re-check timeouts.
-            if timed_out_fn(&req, &time).is_none() {
+            let is_timed_out = timed_out_fn(&req, &time).is_some();
+            if !is_timed_out && self.peers.contains_key(&peer) {
                 continue;
             }
 
             // Remove it now to avoid retrying it both during disconnection and below.
             self.inflight.remove(&req);
 
-            debug!("Request timed out: {req:?} peer={peer}");
-            if matches!(req, InflightRequests::Headers) {
+            if is_timed_out {
+                debug!("Request timed out: {req:?} peer={peer}");
+            }
+            if is_timed_out && matches!(req, InflightRequests::Headers) {
                 let stalled_for = now.duration_since(time).as_secs();
                 info!(
                     "Header request to peer={peer} timed out after {stalled_for}s; re-issuing to a fresh peer"
@@ -1084,8 +1093,12 @@ where
                 // CRITICAL: never drop the request, so we retry it later, on the next tick.
                 // Keep the old timestamp so it stays expired.
                 self.inflight.insert(req, (peer, time));
-                // Retry the remaining requests before returning an error.
-                retry_error = Some(e);
+                // Having nobody to ask was already reported when the peer disconnected. Don't
+                // repeat it on every tick until the request times out.
+                if is_timed_out || !matches!(e, WireError::NoPeersAvailable) {
+                    // Retry the remaining requests before returning an error.
+                    retry_error = Some(e);
+                }
             }
         }
 
