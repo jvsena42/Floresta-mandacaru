@@ -1263,7 +1263,9 @@ where
             .peers
             .values()
             .filter(|peer| {
-                peer.state == PeerStatus::Ready && peer.services.has(service_flags::UTREEXO.into())
+                peer.state == PeerStatus::Ready
+                    && peer.services.has(service_flags::UTREEXO.into())
+                    && !peer.address.is_vpn_made_up()
             })
             .map(|peer| peer.address.clone())
             .collect();
