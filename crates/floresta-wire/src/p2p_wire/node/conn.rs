@@ -15,6 +15,7 @@ use floresta_common::service_flags;
 use floresta_common::try_and_log;
 use floresta_domain::mempool::MempoolBase;
 use rand::RngExt;
+use rand::seq::SliceRandom;
 use tokio::net::tcp::WriteHalf;
 use tokio::spawn;
 use tokio::sync::Mutex;
@@ -447,7 +448,9 @@ where
 
         tokio::task::spawn_blocking(move || {
             let default_port = BitcoinSocketAddr::default_p2p_port(network);
-            let dns_seeds = floresta_chain::get_chain_dns_seeds(network);
+            let mut dns_seeds = floresta_chain::get_chain_dns_seeds(network);
+            // The first seed to answer gives us our first peers. Don't let it always be the same.
+            dns_seeds.shuffle(&mut rand::rng());
 
             let mut total = 0;
             for seed in &dns_seeds {
