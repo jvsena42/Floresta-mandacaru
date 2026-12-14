@@ -231,8 +231,11 @@ impl FromStr for LocalAddress {
 
 impl LocalAddress {
     /// Creates an address we haven't tried yet from an IP and a port
+    ///
+    /// An IPv4 address written as IPv6 (`::ffff:a.b.c.d`) becomes a regular IPv4 one. Otherwise
+    /// it would skip our checks for local and made-up addresses.
     fn from_ip(ip: IpAddr, port: u16) -> Self {
-        let address = match ip {
+        let address = match ip.to_canonical() {
             IpAddr::V4(ip) => AddrV2::Ipv4(ip),
             IpAddr::V6(ip) => AddrV2::Ipv6(ip),
         };
@@ -1649,6 +1652,16 @@ mod test {
             assert_eq!(address.get_port(), 8333);
             assert_eq!(address.state, AddressState::NeverTried);
         }
+
+        // IPv4 addresses can't hide from our checks by being written as IPv6
+        let from_ip = |ip: &str| LocalAddress::from_ip(ip.parse().unwrap(), 8333);
+        assert_eq!(
+            from_ip("::ffff:8.8.8.8").address,
+            from_ip("8.8.8.8").address
+        );
+        assert!(!from_ip("::ffff:127.0.0.1").is_routable());
+        assert!(!from_ip("::ffff:10.0.0.1").is_routable());
+        assert!(from_ip("::ffff:240.0.0.5").is_vpn_made_up());
     }
 
     #[test]
