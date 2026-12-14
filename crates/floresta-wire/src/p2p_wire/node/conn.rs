@@ -432,7 +432,8 @@ where
 
     // === BOOTSTRAPPING ===
 
-    /// Fetch peers from DNS seeds, sending a `NodeNotification` with found ones. Returns
+    /// Fetch peers from DNS seeds, sending a `NodeNotification` with the ones found by each seed
+    /// as soon as it answers: over a proxy, going through all of them can take minutes. Returns
     /// immediately after spawning a background blocking task that performs the work.
     pub(crate) fn get_peers_from_dns(&self) -> Result<(), WireError> {
         let node_sender = self.node_tx.clone();
@@ -448,25 +449,28 @@ where
             let default_port = BitcoinSocketAddr::default_p2p_port(network);
             let dns_seeds = floresta_chain::get_chain_dns_seeds(network);
 
-            let mut addresses = Vec::new();
+            let mut total = 0;
             for seed in &dns_seeds {
-                if let Ok(got) = AddressMan::get_seeds_from_dns(seed, default_port, proxy_addr) {
-                    addresses.extend(got);
+                let Ok(addresses) = AddressMan::get_seeds_from_dns(seed, default_port, proxy_addr)
+                else {
+                    continue;
+                };
+
+                if addresses.is_empty() {
+                    continue;
+                }
+
+                total += addresses.len();
+                if node_sender
+                    .send(NodeNotification::DnsSeedAddresses(addresses))
+                    .is_err()
+                {
+                    debug!("The node stopped before the DNS seed lookups were done");
+                    return;
                 }
             }
 
-            info!(
-                "Fetched {} peer addresses from all DNS seeds",
-                addresses.len()
-            );
-
-            // The node may have stopped during the lookups, which can take minutes over a proxy
-            if node_sender
-                .send(NodeNotification::DnsSeedAddresses(addresses))
-                .is_err()
-            {
-                debug!("The node stopped before the DNS seed lookups were done");
-            }
+            info!("Fetched {total} peer addresses from all DNS seeds");
         });
 
         Ok(())
