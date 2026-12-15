@@ -106,6 +106,60 @@ mod tests {
     }
 
     #[tokio::test]
+    // Verifies that requests left by our last peer go to the next one as soon as it's ready,
+    // without waiting for them to time out.
+    async fn test_orphaned_requests_do_not_wait_for_timeout() {
+        let mut node = latency_node::<SyncNode>();
+        let hash = node.chain.get_block_hash(1).unwrap();
+        let requests = [InflightRequests::Blocks(hash), InflightRequests::Headers];
+
+        // Peer 1 is still connecting, so peer 0 is the only one we can use. It leaves before
+        // answering.
+        let (sender, mut messages) = unbounded_channel();
+        let peer = node.peers.get_mut(&1).unwrap();
+        peer.state = PeerStatus::Awaiting;
+        peer.channel = sender;
+
+        let sent_at = Instant::now();
+        for req in &requests {
+            node.inflight.insert(req.clone(), (0, sent_at));
+        }
+        assert!(node.handle_disconnection(0, 0).is_err());
+
+        // The handshake with peer 1 must keep its own timeout
+        let connect = InflightRequests::Connect(1);
+        node.inflight.insert(connect.clone(), (1, sent_at));
+
+        // Nobody can take them yet. Keep them, and don't report an error on every tick.
+        node.check_for_timeout().unwrap();
+        assert_eq!(node.inflight.remove(&connect), Some((1, sent_at)));
+        assert_eq!(node.inflight.len(), requests.len());
+        assert!(node.inflight.values().all(|&req| req == (0, sent_at)));
+        assert!(messages.try_recv().is_err());
+
+        // Both requests move to peer 1 once it's ready
+        node.peers.get_mut(&1).unwrap().state = PeerStatus::Ready;
+        node.check_for_timeout().unwrap();
+        assert_eq!(node.inflight.len(), requests.len());
+        assert!(node.inflight.values().all(|&(peer, _)| peer == 1));
+
+        let sent: Vec<_> = std::iter::from_fn(|| messages.try_recv().ok()).collect();
+        assert_eq!(sent.len(), requests.len());
+        assert!(
+            sent.iter()
+                .any(|req| matches!(req, NodeRequest::GetBlock(blocks, _) if *blocks == [hash]))
+        );
+        assert!(
+            sent.iter()
+                .any(|req| matches!(req, NodeRequest::GetHeaders(_)))
+        );
+
+        // They are only sent once
+        node.check_for_timeout().unwrap();
+        assert!(messages.try_recv().is_err());
+    }
+
+    #[tokio::test]
     // Verifies that a failed block retry doesn't stop a header retry for the same peer.
     async fn test_mixed_retries() {
         let mut node = latency_node::<SyncNode>();
