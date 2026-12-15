@@ -230,6 +230,19 @@ impl FromStr for LocalAddress {
 }
 
 impl LocalAddress {
+    /// Creates an address we haven't tried yet from an IP and a port
+    ///
+    /// An IPv4 address written as IPv6 (`::ffff:a.b.c.d`) becomes a regular IPv4 one. Otherwise
+    /// it would skip our checks for local and made-up addresses.
+    fn from_ip(ip: IpAddr, port: u16) -> Self {
+        let address = match ip.to_canonical() {
+            IpAddr::V4(ip) => AddrV2::Ipv4(ip),
+            IpAddr::V6(ip) => AddrV2::Ipv6(ip),
+        };
+
+        BitcoinSocketAddr::new(address, port).into()
+    }
+
     pub fn new(
         address: BitcoinSocketAddr,
         last_connected: u64,
@@ -758,14 +771,9 @@ impl AddressMan {
             info!("Fetched {} peer addresses from DNS host: {host}", ips.len());
         }
 
-        let mut addresses = Vec::new();
-        for ip in ips {
-            if let Ok(ip) = format!("{ip}:{default_port}").parse::<LocalAddress>() {
-                addresses.push(ip);
-            }
-        }
-
-        addresses
+        ips.into_iter()
+            .map(|ip| LocalAddress::from_ip(ip, default_port))
+            .collect()
     }
 
     pub fn get_seeds_from_dns(
@@ -1442,13 +1450,26 @@ pub mod dns_proxy {
             .into();
 
         // We will perform two queries in sequence: type=1 (A) and type=28 (AAAA).
-        let mut all_ips = Vec::new();
-        for record_type in [1u8, 28u8] {
-            let mut ips = query(&agent, host, record_type)?;
-            all_ips.append(&mut ips);
-        }
+        let ipv4 = query(&agent, host, 1);
+        let ipv6 = query(&agent, host, 28);
+        merge_answers(ipv4, ipv6)
+    }
 
-        Ok(all_ips)
+    /// Joins the answers of both queries, and only fails if we got no address at all because of
+    /// an error. Over Tor one of them failing is common, and the other's addresses are still good.
+    pub(super) fn merge_answers<E>(
+        ipv4: Result<Vec<IpAddr>, E>,
+        ipv6: Result<Vec<IpAddr>, E>,
+    ) -> Result<Vec<IpAddr>, E> {
+        match (ipv4, ipv6) {
+            (Ok(mut ips), Ok(more)) => {
+                ips.extend(more);
+                Ok(ips)
+            }
+            (Ok(ips), Err(e)) | (Err(e), Ok(ips)) if ips.is_empty() => Err(e),
+            (Ok(ips), Err(_)) | (Err(_), Ok(ips)) => Ok(ips),
+            (Err(e), Err(_)) => Err(e),
+        }
     }
 
     // Helper function that performs a single DoH query for the given record_type.
@@ -1636,6 +1657,79 @@ mod test {
         let _ = load_addresses_from_json("./seeds/mainnet_seeds.json").unwrap();
         let _ = load_addresses_from_json("./seeds/testnet_seeds.json").unwrap();
         let _ = load_addresses_from_json("./seeds/regtest_seeds.json").unwrap();
+    }
+
+    #[test]
+    fn test_fixed_peers_are_from_their_network() {
+        const NETWORKS: [Network; 5] = [
+            Network::Bitcoin,
+            Network::Signet,
+            Network::Testnet,
+            Network::Testnet4,
+            Network::Regtest,
+        ];
+
+        for network in NETWORKS {
+            let seeds: Vec<DiskLocalAddress> =
+                serde_json::from_str(AddressMan::get_net_seeds(network)).unwrap();
+            assert!(!seeds.is_empty());
+
+            let other_ports: Vec<u16> = NETWORKS
+                .into_iter()
+                .filter(|other| *other != network)
+                .map(BitcoinSocketAddr::default_p2p_port)
+                .collect();
+
+            for seed in seeds {
+                assert!(
+                    !other_ports.contains(&seed.port),
+                    "{network} has a seed for another network: {seed:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_one_failed_dns_query_keeps_the_other_answers() {
+        use super::dns_proxy::merge_answers;
+
+        let v4: IpAddr = "8.8.8.8".parse().unwrap();
+        let v6: IpAddr = "2001:4860:4860::8888".parse().unwrap();
+
+        assert_eq!(
+            merge_answers::<&str>(Ok(vec![v4]), Ok(vec![v6])),
+            Ok(vec![v4, v6])
+        );
+        assert_eq!(merge_answers(Ok(vec![v4]), Err("v6")), Ok(vec![v4]));
+        assert_eq!(merge_answers(Err("v4"), Ok(vec![v6])), Ok(vec![v6]));
+        assert_eq!(merge_answers::<&str>(Ok(vec![]), Ok(vec![])), Ok(vec![]));
+
+        // With no address to show, report the error
+        assert_eq!(merge_answers(Ok(vec![]), Err("v6")), Err("v6"));
+        assert_eq!(merge_answers(Err("v4"), Ok(vec![])), Err("v4"));
+        assert_eq!(merge_answers(Err("v4"), Err("v6")), Err("v4"));
+    }
+
+    #[test]
+    fn test_address_from_ip() {
+        for ip in ["8.8.8.8", "2001:4860:4860::8888"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            let address = LocalAddress::from_ip(ip, 8333);
+
+            assert_eq!(address.get_net_address(), Some(ip));
+            assert_eq!(address.get_port(), 8333);
+            assert_eq!(address.state, AddressState::NeverTried);
+        }
+
+        // IPv4 addresses can't hide from our checks by being written as IPv6
+        let from_ip = |ip: &str| LocalAddress::from_ip(ip.parse().unwrap(), 8333);
+        assert_eq!(
+            from_ip("::ffff:8.8.8.8").address,
+            from_ip("8.8.8.8").address
+        );
+        assert!(!from_ip("::ffff:127.0.0.1").is_routable());
+        assert!(!from_ip("::ffff:10.0.0.1").is_routable());
+        assert!(from_ip("::ffff:240.0.0.5").is_vpn_made_up());
     }
 
     #[test]
