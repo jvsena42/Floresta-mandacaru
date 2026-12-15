@@ -437,6 +437,10 @@ pub struct AddressMan {
     /// A map of all peers we know, mapping the address id to the actual address.
     addresses: HashMap<usize, LocalAddress>,
 
+    /// The address and port of every entry in `addresses`, to find duplicates without going
+    /// through all of them.
+    known_addresses: HashSet<BitcoinSocketAddr>,
+
     /// All indexes of "good" addresses
     ///
     /// Good peers are those which we think are live, and haven't banned yet.
@@ -472,6 +476,7 @@ impl AddressMan {
 
         Self {
             addresses: HashMap::new(),
+            known_addresses: HashSet::new(),
             good_addresses: Vec::new(),
             good_peers_by_service: HashMap::new(),
             peers_by_service: HashMap::new(),
@@ -523,23 +528,37 @@ impl AddressMan {
             }
 
             // don't add duplicate addresses
-            if self
-                .addresses
-                .values()
-                .any(|x| x.address == address.address)
-            {
+            if self.known_addresses.contains(&address.address) {
                 continue;
             }
 
             if let std::collections::hash_map::Entry::Vacant(e) = self.addresses.entry(id) {
                 e.insert(address.clone());
-                if address.is_good_address() {
+                self.known_addresses.insert(address.address.clone());
+
+                let is_good = address.is_good_address();
+                if is_good {
                     self.good_addresses.push(id);
                 }
 
-                self.push_if_has_service(address, service_flags::UTREEXO.into());
-                self.push_if_has_service(address, ServiceFlags::NONE); // this means any peer
-                self.push_if_has_service(address, ServiceFlags::COMPACT_FILTERS);
+                // This id is new, so it can't be in these lists yet
+                for service in [
+                    service_flags::UTREEXO.into(),
+                    ServiceFlags::NONE, // this means any peer
+                    ServiceFlags::COMPACT_FILTERS,
+                ] {
+                    if !address.services.has(service) {
+                        continue;
+                    }
+
+                    self.peers_by_service.entry(service).or_default().push(id);
+                    if is_good {
+                        self.good_peers_by_service
+                            .entry(service)
+                            .or_default()
+                            .push(id);
+                    }
+                }
             }
         }
 
@@ -575,15 +594,30 @@ impl AddressMan {
 
         oldest_ids.sort_by_key(|&(_, last_connected)| last_connected);
 
-        for (oldest_id, _) in oldest_ids.into_iter().take(excess) {
-            self.addresses.remove(&oldest_id);
-            self.good_addresses.retain(|&x| x != oldest_id);
-            for peers in self.good_peers_by_service.values_mut() {
-                peers.retain(|&x| x != oldest_id);
-            }
-            for peers in self.peers_by_service.values_mut() {
-                peers.retain(|&x| x != oldest_id);
-            }
+        let removed: HashSet<_> = oldest_ids
+            .into_iter()
+            .take(excess)
+            .map(|(id, _)| id)
+            .collect();
+
+        for &id in &removed {
+            self.remove_address(id);
+        }
+
+        // Drop the removed ids from every list in a single pass
+        self.good_addresses.retain(|id| !removed.contains(id));
+        for peers in self.good_peers_by_service.values_mut() {
+            peers.retain(|id| !removed.contains(id));
+        }
+        for peers in self.peers_by_service.values_mut() {
+            peers.retain(|id| !removed.contains(id));
+        }
+    }
+
+    /// Removes an address, but not its id from the lists that point to it
+    fn remove_address(&mut self, id: usize) {
+        if let Some(removed) = self.addresses.remove(&id) {
+            self.known_addresses.remove(&removed.address);
         }
     }
 
@@ -1194,7 +1228,7 @@ impl AddressMan {
     pub fn update_set_service_flag(&mut self, idx: usize, flags: ServiceFlags) -> &mut Self {
         // if this peer turns out to not have the minimum required services, we remove it
         if !flags.has(ServiceFlags::NETWORK_LIMITED) || !flags.has(ServiceFlags::WITNESS) {
-            self.addresses.remove(&idx);
+            self.remove_address(idx);
             for peers in self.peers_by_service.values_mut() {
                 peers.retain(|&x| x != idx);
             }
@@ -1986,6 +2020,114 @@ mod test {
             *address_man.addresses.values().next().unwrap(),
             v4_with_witness
         );
+    }
+
+    /// Every list must agree with `addresses`, or we would reject addresses we no longer have, or
+    /// pick ids that don't exist.
+    fn assert_consistent(address_man: &AddressMan) {
+        let expected: HashSet<_> = address_man
+            .addresses
+            .values()
+            .map(|address| address.address.clone())
+            .collect();
+        assert_eq!(address_man.known_addresses, expected);
+        assert_eq!(address_man.addresses.len(), expected.len());
+
+        let lists = address_man
+            .peers_by_service
+            .values()
+            .chain(address_man.good_peers_by_service.values())
+            .chain([&address_man.good_addresses]);
+        for ids in lists {
+            let unique: HashSet<_> = ids.iter().collect();
+            assert_eq!(unique.len(), ids.len());
+            assert!(ids.iter().all(|id| address_man.addresses.contains_key(id)));
+        }
+    }
+
+    fn tried_address(last_byte: u8) -> LocalAddress {
+        let mut address: LocalAddress = format!("8.8.8.{last_byte}:8333").parse().unwrap();
+        address.services = ServiceFlags::NETWORK_LIMITED | ServiceFlags::WITNESS;
+        address.state = AddressState::Tried(0);
+        address.last_connected = last_byte.into();
+        address
+    }
+
+    #[test]
+    fn test_duplicate_and_removed_addresses() {
+        let mut address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        let address = tried_address(1);
+        address_man.push_addresses(&[address.clone(), tried_address(2)]);
+
+        // The same address with another id is a duplicate, but another port isn't
+        let mut other_port = tried_address(1);
+        other_port.set_port(8334);
+        address_man.push_addresses(&[tried_address(1), other_port]);
+        assert_eq!(address_man.addresses.len(), 3);
+        assert_consistent(&address_man);
+
+        // Once removed, we can learn about it again
+        address_man.update_set_service_flag(address.id, ServiceFlags::NONE);
+        assert_eq!(address_man.addresses.len(), 2);
+        assert_consistent(&address_man);
+
+        address_man.push_addresses(&[tried_address(1)]);
+        assert_eq!(address_man.addresses.len(), 3);
+        assert_consistent(&address_man);
+    }
+
+    #[test]
+    fn test_address_with_a_taken_id_can_be_added_later() {
+        let mut address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        let first = tried_address(1);
+        let mut second = tried_address(2);
+        second.id = first.id;
+
+        address_man.push_addresses(&[first, second]);
+        assert_eq!(address_man.addresses.len(), 1);
+        assert_consistent(&address_man);
+
+        address_man.push_addresses(&[tried_address(2)]);
+        assert_eq!(address_man.addresses.len(), 2);
+        assert_consistent(&address_man);
+    }
+
+    #[test]
+    fn test_untried_addresses_are_not_good() {
+        let mut address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        let mut address = tried_address(1);
+        address.state = AddressState::NeverTried;
+        address_man.push_addresses(&[address.clone()]);
+
+        let is_listed = |lists: &HashMap<ServiceFlags, Vec<usize>>| {
+            lists.values().any(|ids| ids.contains(&address.id))
+        };
+        assert!(is_listed(&address_man.peers_by_service));
+        assert!(!is_listed(&address_man.good_peers_by_service));
+        assert!(address_man.good_addresses.is_empty());
+    }
+
+    #[test]
+    fn test_prune_keeps_the_newest_addresses() {
+        let mut address_man = AddressMan::new(Some(10), &[ReachableNetworks::IPv4]);
+        let addresses: Vec<_> = (1..=30).map(tried_address).collect();
+        address_man.push_addresses(&addresses);
+
+        assert_consistent(&address_man);
+        assert_eq!(address_man.good_addresses.len(), 10);
+        assert!(
+            address_man
+                .addresses
+                .values()
+                .all(|address| address.last_connected > 20)
+        );
+
+        // A pruned address isn't seen as a duplicate
+        let mut pruned = tried_address(1);
+        pruned.last_connected = 100;
+        address_man.push_addresses(&[pruned.clone()]);
+        assert!(address_man.addresses.contains_key(&pruned.id));
+        assert_consistent(&address_man);
     }
 
     #[test]
