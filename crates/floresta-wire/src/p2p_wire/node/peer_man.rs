@@ -30,6 +30,7 @@ use super::LocalPeerView;
 use super::NodeRequest;
 use super::PeerStatus;
 use super::UtreexoNode;
+use super::conn::MAX_SPLIT_ROUTING_ONION_PEERS;
 use super::conn::is_onion_minimum;
 use crate::address_man::AddressMan;
 use crate::address_man::AddressState;
@@ -490,6 +491,14 @@ where
             version.id, version.user_agent, version.blocks, version.services
         );
 
+        // Split routing limits how many onion peers we keep. This peer is already in the count.
+        let is_extra_onion_peer = self
+            .peers
+            .get(&peer)
+            .is_some_and(|p| p.address.get_onion_addr().is_some())
+            && self.uses_split_routing()
+            && self.regular_onion_peers() > MAX_SPLIT_ROUTING_ONION_PEERS;
+
         if let Some(peer_data) = self.common.peers.get_mut(&peer) {
             peer_data.services = version.services;
             peer_data.address.set_services(version.services);
@@ -497,6 +506,21 @@ where
             peer_data.height = version.blocks;
             peer_data.time_offset = version.time_offset;
             peer_data.transport_protocol = version.transport_protocol;
+
+            // We dialed this peer for its utreexo proofs, but it doesn't have them. While we have
+            // free slots, keep it as a regular block peer: over Tor few connections succeed.
+            if version.kind == ConnectionKind::OutboundFullRelay(service_flags::UTREEXO.into())
+                && !version.services.has(service_flags::UTREEXO.into())
+                && version
+                    .services
+                    .has(ServiceFlags::NETWORK | ServiceFlags::WITNESS)
+                && good_peers_count <= T::MAX_OUTGOING_PEERS
+                && !is_extra_onion_peer
+            {
+                debug!("Peer {peer} has no utreexo proofs, keeping it as a regular peer");
+                version.kind = ConnectionKind::OutboundFullRelay(ServiceFlags::NETWORK);
+                peer_data.kind = version.kind;
+            }
 
             // If this peer doesn't have basic services, we disconnect it
             if let ConnectionKind::OutboundFullRelay(needs)

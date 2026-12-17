@@ -110,7 +110,7 @@ where
     ///   - we have enough utreexo peers to download proofs from (at least 2)
     ///   - we have enough peers to download blocks from (at most `MAX_OUTGOING_PEERS`)
     ///   - we disconnect from peers that are too slow, which could otherwise slow down our IBD
-    fn check_connections(&mut self) -> Result<(), WireError> {
+    pub(crate) fn check_connections(&mut self) -> Result<(), WireError> {
         // With `--connect`, the user pins us to a specific peer set; don't search
         // for extra utreexo or network peers. `maybe_open_connection` still
         // reconnects any fixed peer that has dropped.
@@ -127,8 +127,13 @@ where
         let needs_utreexo = utreexo_peers < 2;
 
         if self.peers_toward_limit() >= SyncNode::MAX_OUTGOING_PEERS {
-            // If we need more utreexo peers, always disconnect the slowest peer
-            let always_disconnect = needs_utreexo;
+            // If we need more utreexo peers, always disconnect the slowest peer. But only if we know
+            // one to connect to, or we would keep dropping good block peers for nothing.
+            let utreexo = service_flags::UTREEXO.into();
+            let always_disconnect = needs_utreexo
+                && self
+                    .address_man
+                    .has_address_for_service(utreexo, self.can_dial_onion_for(utreexo));
             // Don't disconnect from utreexo peers in any case
             let protected_services = &[service_flags::UTREEXO.into()];
 

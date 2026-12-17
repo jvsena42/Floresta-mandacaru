@@ -196,13 +196,13 @@ where
 
     /// [`Self::can_dial_onion`] for a dial that needs `service`. A needed utreexo or
     /// compact-filters service wins over the onion cap: if no clearnet address offering it can be
-    /// dialled, we dial an onion one rather than go without. Other flags are not indexed by the
-    /// address manager, so they never override the cap.
+    /// dialled, we dial an onion one rather than go without. Any other flag, `NETWORK` included,
+    /// never overrides the cap.
     pub(crate) fn can_dial_onion_for(&self, service: ServiceFlags) -> bool {
-        let indexed =
+        let overrides_cap =
             service == service_flags::UTREEXO.into() || service == ServiceFlags::COMPACT_FILTERS;
         self.can_dial_onion()
-            || (indexed && !self.address_man.has_address_for_service(service, false))
+            || (overrides_cap && !self.address_man.has_address_for_service(service, false))
     }
 
     /// Regular onion peers that finished their handshake.
