@@ -59,7 +59,12 @@ mod tests {
     fn idle_node<Context: NodeContext + Default + 'static>(
         datadir: &str,
     ) -> UtreexoNode<TestChain, Context> {
-        let config = FlatChainStoreConfig::new(datadir);
+        // The default store takes gigabytes per test where files aren't sparse, as on Windows.
+        let config = FlatChainStoreConfig {
+            block_index_size: Some(32_768),
+            headers_file_size: Some(32_768),
+            ..FlatChainStoreConfig::new(datadir)
+        };
         let chainstore = FlatChainStore::new(config).unwrap();
         let chain =
             ChainState::open(chainstore, Network::Signet, AssumeValidArg::Disabled).unwrap();
