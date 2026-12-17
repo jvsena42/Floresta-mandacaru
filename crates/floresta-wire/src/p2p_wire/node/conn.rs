@@ -576,19 +576,26 @@ where
 
         self.maybe_open_onion_connection();
 
-        // If the caller requires a specific service flag and we currently have zero
+        // If the caller requires a specific service flag and we currently have too few
         // connected peers advertising it, we must open a new connection even when
         // already at MAX_OUTGOING_PEERS. Otherwise, a peer rotation initiated by the
         // caller (e.g. kicking a regular peer to make room for a compact-filters
         // peer) races with the async shutdown and this early-return silently skips
         // the replacement dial, leaving the service unfulfilled until another
         // disconnect happens organically.
+        //
+        // For utreexo we want two peers, so block sync doesn't depend on a single one for proofs.
+        // Those may go over the limit too, so there is no need to drop a block peer first.
+        let wanted_peers = match required_service == service_flags::UTREEXO.into() {
+            true => MIN_UTREEXO_PEERS,
+            false => 1,
+        };
         let lacks_required_service = required_service != ServiceFlags::NONE
             && self
                 .peer_by_service
                 .get(&required_service)
-                .map(|peers| peers.is_empty())
-                .unwrap_or(true);
+                .map_or(0, |peers| peers.len())
+                < wanted_peers;
 
         if self.peers_toward_limit() >= T::MAX_OUTGOING_PEERS && !lacks_required_service {
             return Ok(());
@@ -682,12 +689,10 @@ where
     /// For peers that don't have any of the `protected_services`, we disconnect the
     /// highest-latency one when any of these hold:
     /// - Its latency is more than 1.5x the median latency across eligible peers.
-    /// - `always` is true.
     /// - Or randomly, with 5% probability.
     pub(crate) fn maybe_disconnect_slowest_peer(
         &self,
         protected_services: &[ServiceFlags],
-        always: bool,
     ) -> Result<(), WireError> {
         /// Require at least 5 samples to compute the median latency. Fewer samples won't
         /// output a meaningful median value.
@@ -723,9 +728,8 @@ where
         let (_, median_latency) = samples[samples.len() / 2];
         let (slowest_peer_id, slowest_latency) = samples[samples.len() - 1];
 
-        let should_disconnect = always
-            || slowest_latency > ALLOWED_DEVIATION * median_latency
-            || rand::rng().random_ratio(1, 20);
+        let should_disconnect =
+            slowest_latency > ALLOWED_DEVIATION * median_latency || rand::rng().random_ratio(1, 20);
 
         if !should_disconnect {
             return Ok(());
@@ -772,6 +776,9 @@ where
         Ok(())
     }
 }
+
+/// How many utreexo peers we look for during block sync, to diversify our requests.
+pub(crate) const MIN_UTREEXO_PEERS: usize = 2;
 
 /// How many regular onion peers a node keeps when only onion peers go through Tor. Onion
 /// circuits are slow, so the rest of the outbound slots stay on clearnet to keep sync fast.

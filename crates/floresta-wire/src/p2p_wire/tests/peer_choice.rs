@@ -301,43 +301,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn block_peers_are_not_dropped_when_no_other_utreexo_peer_is_known() {
-        // With all slots taken and a single utreexo peer, count how many checks drop a peer
-        let count_drops = |utreexo_address: Option<LocalAddress>| {
+    async fn looking_for_a_second_utreexo_peer_does_not_drop_block_peers() {
+        // All slots are taken, by `utreexo_peers` utreexo peers and block peers. Returns how many
+        // of 20 checks dropped a peer, and whether we dialed the utreexo address we know.
+        let check_connections = |utreexo_peers: u32| {
             let datadir = format!("./tmp-db/{}.peer_choice", rand::random::<u32>());
             let mut node: TestNode = idle_node(&datadir);
             node.config.disable_dns_seeds = true;
-            node.address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
-            node.address_man.push_addresses(utreexo_address.as_slice());
+            // Nothing listens there, so the dial never leaves this machine
+            node.socks5 = Some(Socks5StreamBuilder::new("127.0.0.1:1".parse().unwrap()));
 
-            let _utreexo = add_peer(&mut node, 0, 3, 10.0);
-            let mut others: Vec<_> = (1..SyncNode::MAX_OUTGOING_PEERS as u32)
+            let mut address: LocalAddress = "8.8.8.8:8333".parse().unwrap();
+            address.set_services(
+                ServiceFlags::NETWORK_LIMITED
+                    | ServiceFlags::WITNESS
+                    | service_flags::UTREEXO.into(),
+            );
+            node.address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+            node.address_man.push_addresses(&[address]);
+
+            let slots = SyncNode::MAX_OUTGOING_PEERS as u32;
+            let mut channels: Vec<_> = (0..slots)
                 .map(|id| {
                     let channel = add_peer(&mut node, id, 3, 10.0);
-                    node.peers.get_mut(&id).unwrap().services = ServiceFlags::NETWORK;
+                    if id >= utreexo_peers {
+                        node.peers.get_mut(&id).unwrap().services = ServiceFlags::NETWORK;
+                    }
                     channel
                 })
                 .collect();
             node.peer_by_service
-                .insert(service_flags::UTREEXO.into(), vec![0]);
+                .insert(service_flags::UTREEXO.into(), (0..utreexo_peers).collect());
+            node.peer_id_count = slots;
 
-            (0..20)
+            let drops = (0..20)
                 .filter(|_| {
                     node.check_connections().unwrap();
-                    others
+                    channels
                         .iter_mut()
                         .any(|peer| matches!(peer.try_recv(), Ok(NodeRequest::Shutdown)))
                 })
-                .count()
+                .count();
+            (drops, node.peers.len() > slots as usize)
         };
 
-        let mut address: LocalAddress = "8.8.8.8:8333".parse().unwrap();
-        address.set_services(
-            ServiceFlags::NETWORK_LIMITED | ServiceFlags::WITNESS | service_flags::UTREEXO.into(),
-        );
-        assert_eq!(count_drops(Some(address)), 20);
-        // Every check still has a 1 in 20 chance to rotate the slowest peer
-        assert!(count_drops(None) < 15);
+        let (drops, dialed) = check_connections(1);
+        // Every check has a 1 in 20 chance to rotate the slowest peer
+        assert!(drops < 15);
+        assert!(dialed);
+
+        let (_, dialed) = check_connections(2);
+        assert!(!dialed, "two are enough, so the limit applies");
     }
 
     #[tokio::test]
