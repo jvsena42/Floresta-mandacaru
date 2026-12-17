@@ -14,6 +14,7 @@ mod tests {
     use bitcoin::Network;
     use bitcoin::hashes::Hash;
     use bitcoin::p2p::ServiceFlags;
+    use bitcoin::p2p::address::AddrV2;
     use floresta_chain::AssumeValidArg;
     use floresta_chain::ChainState;
     use floresta_chain::FlatChainStore;
@@ -28,6 +29,9 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use crate::address_man::AddressMan;
+    use crate::address_man::LocalAddress;
+    use crate::address_man::ReachableNetworks;
+    use crate::bitcoin_socket_addr::BitcoinSocketAddr;
     use crate::block_proof::UtreexoProof;
     use crate::node::ConnectionKind;
     use crate::node::InflightRequests;
@@ -41,6 +45,7 @@ mod tests {
     use crate::node_context::NodeContext;
     use crate::p2p_wire::peer::PeerMessages;
     use crate::p2p_wire::peer::Version;
+    use crate::p2p_wire::socks::Socks5StreamBuilder;
     use crate::p2p_wire::tests::utils::get_node_config;
     use crate::p2p_wire::tests::utils::signet_blocks;
     use crate::p2p_wire::tests::utils::signet_headers;
@@ -54,7 +59,12 @@ mod tests {
     fn idle_node<Context: NodeContext + Default + 'static>(
         datadir: &str,
     ) -> UtreexoNode<TestChain, Context> {
-        let config = FlatChainStoreConfig::new(datadir);
+        // The default store takes gigabytes per test where files aren't sparse, as on Windows.
+        let config = FlatChainStoreConfig {
+            block_index_size: Some(32_768),
+            headers_file_size: Some(32_768),
+            ..FlatChainStoreConfig::new(datadir)
+        };
         let chainstore = FlatChainStore::new(config).unwrap();
         let chain =
             ChainState::open(chainstore, Network::Signet, AssumeValidArg::Disabled).unwrap();
@@ -211,6 +221,142 @@ mod tests {
         node.handle_notification(NodeNotification::FromPeer(peer, message, Instant::now()))
             .await
             .unwrap();
+    }
+
+    /// Finishes the handshake of a peer dialed for utreexo proofs that only has `services`, with
+    /// `others` peers already connected. Returns whether the node kept it.
+    fn keeps_peer_dialed_for_utreexo(services: ServiceFlags, others: usize) -> bool {
+        let datadir = format!("./tmp-db/{}.peer_choice", rand::random::<u32>());
+        let mut node: TestNode = idle_node(&datadir);
+        let _others: Vec<_> = (0..others)
+            .map(|i| add_peer(&mut node, i as u32 + 2, 3, 10.0))
+            .collect();
+        let mut channel = add_peer(&mut node, 1, 3, 10.0);
+
+        let kind = ConnectionKind::OutboundFullRelay(service_flags::UTREEXO.into());
+        node.peers.get_mut(&1).unwrap().kind = kind;
+        // Only the handshake should list the peer under its services
+        node.peer_by_service.clear();
+        let ready = Version {
+            services,
+            kind,
+            ..version(1, 3)
+        };
+        node.handle_peer_ready(1, ready).unwrap();
+
+        let mut kept = true;
+        while let Ok(request) = channel.try_recv() {
+            kept &= request != NodeRequest::Shutdown;
+        }
+        let regular = ConnectionKind::OutboundFullRelay(ServiceFlags::NETWORK);
+        assert_eq!(node.peers[&1].kind == regular, kept);
+        let is_block_peer = node
+            .peer_by_service
+            .get(&ServiceFlags::NETWORK)
+            .is_some_and(|peers| peers.contains(&1));
+        assert_eq!(is_block_peer, kept);
+        kept
+    }
+
+    #[tokio::test]
+    async fn a_block_peer_without_proofs_is_kept_while_there_are_free_slots() {
+        let pruned = ServiceFlags::NETWORK_LIMITED | ServiceFlags::WITNESS;
+        let full = pruned | ServiceFlags::NETWORK;
+        let limit = SyncNode::MAX_OUTGOING_PEERS;
+
+        assert!(keeps_peer_dialed_for_utreexo(full, 0));
+        assert!(keeps_peer_dialed_for_utreexo(full, limit - 1));
+        assert!(!keeps_peer_dialed_for_utreexo(full, limit));
+        assert!(
+            !keeps_peer_dialed_for_utreexo(pruned, 0),
+            "it can't serve the blocks we sync"
+        );
+    }
+
+    #[tokio::test]
+    async fn split_routing_does_not_keep_a_third_onion_peer_without_proofs() {
+        let full = ServiceFlags::NETWORK | ServiceFlags::NETWORK_LIMITED | ServiceFlags::WITNESS;
+        let kind = ConnectionKind::OutboundFullRelay(service_flags::UTREEXO.into());
+
+        for (onion_peers, is_kept) in [(2, true), (3, false)] {
+            let datadir = format!("./tmp-db/{}.peer_choice", rand::random::<u32>());
+            let mut node: TestNode = idle_node(&datadir);
+            node.onion_socks5 = Some(Socks5StreamBuilder::new("127.0.0.1:9050".parse().unwrap()));
+            let mut channels: Vec<_> = (1..=onion_peers)
+                .map(|id| {
+                    let channel = add_peer(&mut node, id, 3, 10.0);
+                    let onion = BitcoinSocketAddr::new(AddrV2::TorV3([id as u8; 32]), 8333);
+                    node.peers.get_mut(&id).unwrap().address = onion.into();
+                    channel
+                })
+                .collect();
+
+            let ready = Version {
+                services: full,
+                kind,
+                ..version(1, 3)
+            };
+            node.handle_peer_ready(1, ready).unwrap();
+            let mut shutdown = false;
+            while let Ok(request) = channels[0].try_recv() {
+                shutdown |= request == NodeRequest::Shutdown;
+            }
+            assert_eq!(!shutdown, is_kept, "{onion_peers} onion peers");
+        }
+    }
+
+    #[tokio::test]
+    async fn looking_for_a_second_utreexo_peer_does_not_drop_block_peers() {
+        // All slots are taken, by `utreexo_peers` utreexo peers and block peers. Returns how many
+        // of 20 checks dropped a peer, and whether we dialed the utreexo address we know.
+        let check_connections = |utreexo_peers: u32| {
+            let datadir = format!("./tmp-db/{}.peer_choice", rand::random::<u32>());
+            let mut node: TestNode = idle_node(&datadir);
+            node.config.disable_dns_seeds = true;
+            // Nothing listens there, so the dial never leaves this machine
+            node.socks5 = Some(Socks5StreamBuilder::new("127.0.0.1:1".parse().unwrap()));
+
+            let mut address: LocalAddress = "8.8.8.8:8333".parse().unwrap();
+            address.set_services(
+                ServiceFlags::NETWORK_LIMITED
+                    | ServiceFlags::WITNESS
+                    | service_flags::UTREEXO.into(),
+            );
+            node.address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+            node.address_man.push_addresses(&[address]);
+
+            let slots = SyncNode::MAX_OUTGOING_PEERS as u32;
+            let mut channels: Vec<_> = (0..slots)
+                .map(|id| {
+                    let channel = add_peer(&mut node, id, 3, 10.0);
+                    if id >= utreexo_peers {
+                        node.peers.get_mut(&id).unwrap().services = ServiceFlags::NETWORK;
+                    }
+                    channel
+                })
+                .collect();
+            node.peer_by_service
+                .insert(service_flags::UTREEXO.into(), (0..utreexo_peers).collect());
+            node.peer_id_count = slots;
+
+            let drops = (0..20)
+                .filter(|_| {
+                    node.check_connections().unwrap();
+                    channels
+                        .iter_mut()
+                        .any(|peer| matches!(peer.try_recv(), Ok(NodeRequest::Shutdown)))
+                })
+                .count();
+            (drops, node.peers.len() > slots as usize)
+        };
+
+        let (drops, dialed) = check_connections(1);
+        // Every check has a 1 in 20 chance to rotate the slowest peer
+        assert!(drops < 15);
+        assert!(dialed);
+
+        let (_, dialed) = check_connections(2);
+        assert!(!dialed, "two are enough, so the limit applies");
     }
 
     #[tokio::test]

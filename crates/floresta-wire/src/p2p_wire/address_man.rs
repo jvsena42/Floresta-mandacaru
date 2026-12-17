@@ -555,11 +555,7 @@ impl AddressMan {
                 }
 
                 // This id is new, so it can't be in these lists yet
-                for service in [
-                    service_flags::UTREEXO.into(),
-                    ServiceFlags::NONE, // this means any peer
-                    ServiceFlags::COMPACT_FILTERS,
-                ] {
+                for service in Self::indexed_services() {
                     if !address.services.has(service) {
                         continue;
                     }
@@ -704,6 +700,16 @@ impl AddressMan {
         true
     }
 
+    /// The services we look peers up by. Asking for any other service finds no address.
+    fn indexed_services() -> [ServiceFlags; 4] {
+        [
+            ServiceFlags::NONE, // this means any peer
+            ServiceFlags::NETWORK,
+            ServiceFlags::COMPACT_FILTERS,
+            service_flags::UTREEXO.into(),
+        ]
+    }
+
     fn push_if_has_service(&mut self, address: &LocalAddress, service: ServiceFlags) {
         if !address.services.has(service) {
             return;
@@ -804,7 +810,9 @@ impl AddressMan {
             let host = format!("x49.{}", seed.seed);
             let _addresses = Self::do_lookup(&host, default_port, socks5);
             let _addresses = _addresses.into_iter().map(|mut x| {
+                // x49 is NETWORK | WITNESS | COMPACT_FILTERS
                 x.services = ServiceFlags::COMPACT_FILTERS
+                    | ServiceFlags::NETWORK
                     | ServiceFlags::NETWORK_LIMITED
                     | ServiceFlags::WITNESS;
                 x.state = AddressState::Tried(now);
@@ -819,7 +827,9 @@ impl AddressMan {
             let host = format!("x9.{}", seed.seed);
             let _addresses = Self::do_lookup(&host, default_port, socks5);
             let _addresses = _addresses.into_iter().map(|mut x| {
-                x.services = ServiceFlags::NETWORK_LIMITED | ServiceFlags::WITNESS;
+                // x9 is NETWORK | WITNESS
+                x.services =
+                    ServiceFlags::NETWORK | ServiceFlags::NETWORK_LIMITED | ServiceFlags::WITNESS;
                 x.state = AddressState::Tried(now);
                 x
             });
@@ -1137,19 +1147,16 @@ impl AddressMan {
         }
 
         match state {
-            AddressState::Banned(_) => {
-                self.good_addresses.retain(|&x| x != idx);
-            }
             AddressState::Tried(_) => {
                 if !self.good_addresses.contains(&idx) {
                     self.good_addresses.push(idx);
                 }
 
                 if let Some(address) = self.addresses.get(&idx).cloned() {
-                    self.push_if_has_service(&address, service_flags::UTREEXO.into());
                     self.push_if_has_service(&address, service_flags::UTREEXO_ARCHIVE.into());
-                    self.push_if_has_service(&address, ServiceFlags::NONE); // this means any peer
-                    self.push_if_has_service(&address, ServiceFlags::COMPACT_FILTERS);
+                    for service in Self::indexed_services() {
+                        self.push_if_has_service(&address, service);
+                    }
                 }
             }
             AddressState::NeverTried => {
@@ -1166,12 +1173,12 @@ impl AddressMan {
 
                 // push to the good peers by service
                 if let Some(address) = self.addresses.get(&idx).cloned() {
-                    self.push_if_has_service(&address, service_flags::UTREEXO.into());
-                    self.push_if_has_service(&address, ServiceFlags::NONE); // this means any peer
-                    self.push_if_has_service(&address, ServiceFlags::COMPACT_FILTERS);
+                    for service in Self::indexed_services() {
+                        self.push_if_has_service(&address, service);
+                    }
                 }
             }
-            AddressState::Failed(_) => {
+            AddressState::Failed(_) | AddressState::Banned(_) => {
                 self.good_addresses.retain(|&x| x != idx);
                 for peers in self.good_peers_by_service.values_mut() {
                     peers.retain(|&x| x != idx);
@@ -1195,10 +1202,12 @@ impl AddressMan {
         }
     }
 
-    /// Removes a peer from the list of peers known to have some service
+    /// Removes a peer from the lists of peers known to have some service
     fn remove_peer_from_service(&mut self, idx: usize, service: ServiceFlags) {
-        if let Some(peers) = self.peers_by_service.get_mut(&service) {
-            peers.retain(|&x| x != idx);
+        for lists in [&mut self.peers_by_service, &mut self.good_peers_by_service] {
+            if let Some(peers) = lists.get_mut(&service) {
+                peers.retain(|&x| x != idx);
+            }
         }
     }
 
@@ -1223,13 +1232,13 @@ impl AddressMan {
     /// This function is called when we receive a version message from a peer, telling which
     /// services it advertises.
     ///
-    /// We only index for Compact Filters and Utreexo. For NODE_NETWORK and NODE_WITNESS we already
-    /// filter them out when we add them to the address manager, therefore, all peers in this list
-    /// is already known for having those. And we don't care about the rest of the services,
-    /// like NODE_BLOOM.
+    /// We only index the services in [`Self::indexed_services`]. Peers without NODE_WITNESS or
+    /// NODE_NETWORK_LIMITED never get into the address manager, and we don't care about the rest
+    /// of the services, like NODE_BLOOM.
     fn update_peer_services_buckets(&mut self, idx: usize) {
-        self.update_peer_for_service(idx, service_flags::UTREEXO.into());
-        self.update_peer_for_service(idx, ServiceFlags::COMPACT_FILTERS);
+        for service in Self::indexed_services() {
+            self.update_peer_for_service(idx, service);
+        }
     }
 
     /// Updates the service flags after we receive a version message
@@ -2184,6 +2193,78 @@ mod test {
         address_man.push_addresses(&[tried_address(2)]);
         assert_eq!(address_man.addresses.len(), 2);
         assert_consistent(&address_man);
+    }
+
+    #[test]
+    fn test_network_peers_can_be_found_by_service() {
+        let mut address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        let pruned = tried_address(1);
+        let mut full = tried_address(2);
+        full.services |= ServiceFlags::NETWORK;
+        address_man.push_addresses(&[pruned.clone(), full.clone()]);
+
+        // Block sync asks for `NETWORK` peers, and a pruned peer isn't one
+        for _ in 0..20 {
+            let (id, _) = address_man
+                .get_address_to_connect(ServiceFlags::NETWORK, false)
+                .expect("we know a peer with this service");
+            assert_eq!(id, full.id);
+        }
+
+        // Unless its handshake says otherwise
+        address_man
+            .update_set_service_flag(pruned.id, pruned.services | ServiceFlags::NETWORK)
+            .update_set_state(full.id, AddressState::Connected);
+        let (id, _) = address_man
+            .get_address_to_connect(ServiceFlags::NETWORK, false)
+            .expect("the other peer has this service now");
+        assert_eq!(id, pruned.id);
+        assert_consistent(&address_man);
+    }
+
+    #[test]
+    fn test_peer_without_a_service_is_not_picked_for_it_again() {
+        let mut address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        let real_services = ServiceFlags::NETWORK_LIMITED | ServiceFlags::WITNESS;
+        let mut address = tried_address(1);
+        address.services = real_services | service_flags::UTREEXO.into();
+        address_man.push_addresses(std::slice::from_ref(&address));
+
+        let utreexo = service_flags::UTREEXO.into();
+        assert!(address_man.get_address_to_connect(utreexo, false).is_some());
+
+        // We connect, and the handshake shows that it isn't a utreexo peer
+        address_man
+            .update_set_state(address.id, AddressState::Tried(0))
+            .update_set_service_flag(address.id, real_services);
+        assert!(address_man.get_address_to_connect(utreexo, false).is_none());
+        assert!(
+            address_man
+                .get_address_to_connect(ServiceFlags::NONE, false)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_a_banned_address_does_not_hide_the_others() {
+        for service in AddressMan::indexed_services() {
+            let mut address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+            let mut banned = tried_address(1);
+            banned.services |= service;
+            let mut untried = tried_address(2);
+            untried.services |= service;
+            untried.state = AddressState::NeverTried;
+            address_man.push_addresses(&[banned.clone(), untried.clone()]);
+
+            address_man
+                .update_set_state(banned.id, AddressState::Connected)
+                .update_set_state(banned.id, AddressState::Banned(86_400));
+            let (id, _) = address_man
+                .get_address_to_connect(service, false)
+                .expect("the other address can be dialed");
+            assert_eq!(id, untried.id);
+            assert_consistent(&address_man);
+        }
     }
 
     #[test]

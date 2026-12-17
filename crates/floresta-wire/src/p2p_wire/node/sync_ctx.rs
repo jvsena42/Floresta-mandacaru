@@ -20,6 +20,7 @@ use tracing::info;
 use crate::node::ConnectionKind;
 use crate::node::NodeNotification;
 use crate::node::UtreexoNode;
+use crate::node::conn::MIN_UTREEXO_PEERS;
 use crate::node::periodic_job;
 use crate::node_context::LoopControl;
 use crate::node_context::NodeContext;
@@ -107,10 +108,11 @@ where
     }
 
     /// This function will periodically check our connections, to ensure that:
-    ///   - we have enough utreexo peers to download proofs from (at least 2)
+    ///   - we have enough utreexo peers to download proofs from (at least [`MIN_UTREEXO_PEERS`],
+    ///     which may go over `MAX_OUTGOING_PEERS`)
     ///   - we have enough peers to download blocks from (at most `MAX_OUTGOING_PEERS`)
     ///   - we disconnect from peers that are too slow, which could otherwise slow down our IBD
-    fn check_connections(&mut self) -> Result<(), WireError> {
+    pub(crate) fn check_connections(&mut self) -> Result<(), WireError> {
         // With `--connect`, the user pins us to a specific peer set; don't search
         // for extra utreexo or network peers. `maybe_open_connection` still
         // reconnects any fixed peer that has dropped.
@@ -123,16 +125,13 @@ where
             .get(&service_flags::UTREEXO.into())
             .map_or(0, |peers| peers.len());
 
-        // We are looking for at least two utreexo peers to diversify our requests
-        let needs_utreexo = utreexo_peers < 2;
+        let needs_utreexo = utreexo_peers < MIN_UTREEXO_PEERS;
 
         if self.peers_toward_limit() >= SyncNode::MAX_OUTGOING_PEERS {
-            // If we need more utreexo peers, always disconnect the slowest peer
-            let always_disconnect = needs_utreexo;
             // Don't disconnect from utreexo peers in any case
             let protected_services = &[service_flags::UTREEXO.into()];
 
-            self.maybe_disconnect_slowest_peer(protected_services, always_disconnect)?;
+            self.maybe_disconnect_slowest_peer(protected_services)?;
         }
 
         if needs_utreexo {
