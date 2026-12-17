@@ -1147,9 +1147,6 @@ impl AddressMan {
         }
 
         match state {
-            AddressState::Banned(_) => {
-                self.good_addresses.retain(|&x| x != idx);
-            }
             AddressState::Tried(_) => {
                 if !self.good_addresses.contains(&idx) {
                     self.good_addresses.push(idx);
@@ -1181,7 +1178,7 @@ impl AddressMan {
                     }
                 }
             }
-            AddressState::Failed(_) => {
+            AddressState::Failed(_) | AddressState::Banned(_) => {
                 self.good_addresses.retain(|&x| x != idx);
                 for peers in self.good_peers_by_service.values_mut() {
                     peers.retain(|&x| x != idx);
@@ -2246,6 +2243,28 @@ mod test {
                 .get_address_to_connect(ServiceFlags::NONE, false)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn test_a_banned_address_does_not_hide_the_others() {
+        for service in AddressMan::indexed_services() {
+            let mut address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+            let mut banned = tried_address(1);
+            banned.services |= service;
+            let mut untried = tried_address(2);
+            untried.services |= service;
+            untried.state = AddressState::NeverTried;
+            address_man.push_addresses(&[banned.clone(), untried.clone()]);
+
+            address_man
+                .update_set_state(banned.id, AddressState::Connected)
+                .update_set_state(banned.id, AddressState::Banned(86_400));
+            let (id, _) = address_man
+                .get_address_to_connect(service, false)
+                .expect("the other address can be dialed");
+            assert_eq!(id, untried.id);
+            assert_consistent(&address_man);
+        }
     }
 
     #[test]
