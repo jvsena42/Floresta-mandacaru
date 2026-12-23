@@ -5,7 +5,6 @@
 //! This module provides [`init_logging`] which sets up a [`tracing`] subscriber with optional
 //! stdout and file output layers. It is used by both the CLI binary and the FFI layer.
 
-use std::fs;
 use std::io;
 use std::io::IsTerminal;
 
@@ -17,11 +16,19 @@ use tracing_subscriber::fmt::time::ChronoLocal;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+use crate::capped_log_file::CappedLogFile;
+
+/// How big `debug.log` gets before it is moved to `debug.log.1`, which holds as much again.
+const MAX_LOG_FILE_LEN: u64 = 10 * 1024 * 1024;
+
 /// Set up the logger for `florestad`.
 ///
 /// This logger will subscribe to `tracing` events, filter them according to the defined log
 /// level, and format them based on the output destination. Logs can be directed to `stdout`, a
 /// file, both, or neither.
+///
+/// The file is `debug.log` in `data_dir`. It is limited to 10 MiB, with the lines before that in
+/// `debug.log.1`.
 pub fn init_logging(
     data_dir: &str,
     log_to_file: bool,
@@ -37,14 +44,9 @@ pub fn init_logging(
 
     let base_filter = log_filter.clone();
 
-    // Validate the log file path.
-    if log_to_file {
-        let file_path = format!("{data_dir}/debug.log");
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&file_path)?;
-    }
+    let log_file = log_to_file
+        .then(|| CappedLogFile::open(format!("{data_dir}/debug.log"), MAX_LOG_FILE_LEN))
+        .transpose()?;
 
     // Timer for log events.
     let log_timer = ChronoLocal::new("%Y-%m-%d %H:%M:%S".to_string());
@@ -62,9 +64,8 @@ pub fn init_logging(
 
     // File layer: non-blocking writer. Keep the `WorkerGuard` so logs flush on drop.
     let mut guard = None;
-    let fmt_layer_logfile = log_to_file.then(|| {
-        let file_appender = tracing_appender::rolling::never(data_dir, "debug.log");
-        let (non_blocking, file_guard) = tracing_appender::non_blocking(file_appender);
+    let fmt_layer_logfile = log_file.map(|log_file| {
+        let (non_blocking, file_guard) = tracing_appender::non_blocking(log_file);
         guard = Some(file_guard);
 
         fmt::layer()
