@@ -4,6 +4,7 @@ name: Functional Tests
 
 on:
   push:
+    branches: [master]
   pull_request:
 
 # A push over a branch (a rebase, a rebuilt stack of PRs) supersedes the runs of the commits it
