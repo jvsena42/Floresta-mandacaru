@@ -27,8 +27,8 @@ const MAX_LOG_FILE_LEN: u64 = 10 * 1024 * 1024;
 /// level, and format them based on the output destination. Logs can be directed to `stdout`, a
 /// file, both, or neither.
 ///
-/// The file is `debug.log` in `data_dir`. It is limited to [`MAX_LOG_FILE_LEN`], with the lines
-/// before that in `debug.log.1`.
+/// The file is `debug.log` in `data_dir`. It is limited to 10 MiB, with the lines before that in
+/// `debug.log.1`.
 pub fn init_logging(
     data_dir: &str,
     log_to_file: bool,

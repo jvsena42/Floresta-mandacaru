@@ -81,7 +81,11 @@ impl CappedLogFile {
     }
 
     fn clear(&mut self) -> io::Result<()> {
-        self.file.set_len(0)?;
+        // On Windows, a file opened to append can't be truncated
+        OpenOptions::new()
+            .write(true)
+            .open(&self.path)?
+            .set_len(0)?;
         self.len = 0;
         Ok(())
     }
