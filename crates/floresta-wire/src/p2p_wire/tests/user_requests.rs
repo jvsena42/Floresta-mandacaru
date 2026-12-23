@@ -109,6 +109,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_request_skips_a_peer_that_is_already_gone() {
+        let (mut node, mut messages) = node_with_peers(3);
+        let user_request = UserRequest::Block(node.chain.get_block_hash(1).unwrap());
+
+        let mut reply = request(&mut node, &user_request).await;
+        let first = node.inflight_user_requests[&user_request].peer;
+        let gone = (first + 1) % 3;
+        let alive = (first + 2) % 3;
+
+        // Both leave at once, but we only know about the first
+        messages[gone as usize].close();
+        node.handle_disconnection(first, first as usize).unwrap();
+
+        assert_eq!(reply.try_recv().unwrap_err(), TryRecvError::Empty);
+        assert_eq!(node.inflight_user_requests[&user_request].peer, alive);
+    }
+
+    #[tokio::test]
+    async fn test_an_abandoned_request_is_not_moved() {
+        let (mut node, mut messages) = node_with_peers(2);
+        let user_request = UserRequest::Block(node.chain.get_block_hash(1).unwrap());
+
+        drop(request(&mut node, &user_request).await);
+        let first = node.inflight_user_requests[&user_request].peer;
+        node.handle_disconnection(first, first as usize).unwrap();
+
+        assert!(node.inflight_user_requests.is_empty());
+        assert!(messages[1 - first as usize].try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_a_moved_request_gets_a_full_timeout() {
+        let (mut node, _messages) = node_with_peers(2);
+        let user_request = UserRequest::Block(node.chain.get_block_hash(1).unwrap());
+        let almost_expired = Instant::now() - Duration::from_secs(RunningNode::REQUEST_TIMEOUT - 1);
+        let expired = Instant::now() - Duration::from_secs(RunningNode::REQUEST_TIMEOUT + 1);
+
+        let mut reply = request(&mut node, &user_request).await;
+        let inflight = node.inflight_user_requests.get_mut(&user_request).unwrap();
+        inflight.sent_at = almost_expired;
+        let first = inflight.peer;
+        let second = 1 - first;
+
+        node.handle_disconnection(first, first as usize).unwrap();
+        let inflight = node.inflight_user_requests.get_mut(&user_request).unwrap();
+        assert!(inflight.sent_at > almost_expired);
+
+        // If the new peer doesn't answer either, it is the one to blame
+        inflight.sent_at = expired;
+        node.check_for_timeout().unwrap();
+        assert_eq!(reply.try_recv().unwrap_err(), TryRecvError::Closed);
+        assert_eq!(node.peers[&second].banscore, 1);
+    }
+
+    #[tokio::test]
     async fn test_request_that_makes_peers_leave_is_given_up_on() {
         let retries = TestNode::MAX_USER_REQUEST_RETRIES as usize;
         let (mut node, _messages) = node_with_peers(retries + 2);

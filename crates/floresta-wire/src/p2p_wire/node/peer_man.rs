@@ -150,8 +150,12 @@ where
         // message latency, we clamp it to `EPS` so `lowest_time / time_i` stays finite and stable.
         const EPS: f64 = 1e-9;
 
-        let is_ready =
-            |peer: &LocalPeerView| peer.services.has(service) && peer.state == PeerStatus::Ready;
+        // A closed channel means that the peer is gone, but we have yet to process that
+        let is_ready = |peer: &LocalPeerView| {
+            peer.services.has(service)
+                && peer.state == PeerStatus::Ready
+                && !peer.channel.is_closed()
+        };
         let ready_peers = |at_least: u32| -> Vec<(&PeerId, &LocalPeerView)> {
             self.peers
                 .iter()
