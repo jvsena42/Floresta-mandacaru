@@ -617,7 +617,7 @@ where
                     .remove(&UserRequest::Block(block))
                 {
                     request
-                        .2
+                        .responder
                         .send(NodeResponse::Block(None))
                         .map_err(|_| WireError::ResponseSendError)?;
                 }
@@ -629,7 +629,7 @@ where
                     .remove(&UserRequest::MempoolTransaction(tx))
                 {
                     request
-                        .2
+                        .responder
                         .send(NodeResponse::MempoolTransaction(None))
                         .map_err(|_| WireError::ResponseSendError)?;
                 }
@@ -650,7 +650,7 @@ where
             .remove(&UserRequest::MempoolTransaction(txid))
         {
             request
-                .2
+                .responder
                 .send(NodeResponse::MempoolTransaction(Some(tx)))
                 .map_err(|_| WireError::ResponseSendError)?;
         }
@@ -691,25 +691,28 @@ where
                 Ok(None)
             }
             PeerMessages::CFHeaders(headers) => {
-                let request = self.inflight_user_requests.iter().find_map(
-                    |(request, (request_peer, _, _))| match request {
+                let request = self
+                    .inflight_user_requests
+                    .iter()
+                    .find_map(|(request, inflight)| match request {
                         UserRequest::GetCFilterHeaders { stop_hash, .. }
-                            if *stop_hash == headers.stop_hash && *request_peer == peer =>
+                            if *stop_hash == headers.stop_hash && inflight.peer == peer =>
                         {
                             Some(request.clone())
                         }
                         _ => None,
-                    },
-                );
+                    });
 
                 if let Some(request) = request {
-                    if let Some((_, _, responder)) = self.inflight_user_requests.remove(&request) {
+                    if let Some(inflight) = self.inflight_user_requests.remove(&request) {
                         self.remember_filter_server(
                             FilterDataKind::Headers,
                             headers.stop_hash,
                             peer,
                         );
-                        let _ = responder.send(NodeResponse::CFilterHeaders(headers));
+                        let _ = inflight
+                            .responder
+                            .send(NodeResponse::CFilterHeaders(headers));
                     }
                 } else {
                     // Most likely the tail of a request that timed out: a batch is up to
@@ -721,10 +724,12 @@ where
                 Ok(None)
             }
             PeerMessages::BlockFilter((block_hash, filter)) => {
-                let request = self.inflight_user_requests.iter().find_map(
-                    |(request, (request_peer, _, _))| match request {
+                let request = self
+                    .inflight_user_requests
+                    .iter()
+                    .find_map(|(request, inflight)| match request {
                         UserRequest::GetCFilters { block_hashes, .. }
-                            if *request_peer == peer
+                            if inflight.peer == peer
                                 && self
                                     .inflight_filter_batches
                                     .get(request)
@@ -734,8 +739,7 @@ where
                             Some(request.clone())
                         }
                         _ => None,
-                    },
-                );
+                    });
 
                 if let Some(request) = request {
                     self.last_filter_progress.insert(peer, Instant::now());
@@ -756,11 +760,9 @@ where
                             .inflight_filter_batches
                             .remove(&request)
                             .expect("completed filter batch exists");
-                        if let Some((_, _, responder)) =
-                            self.inflight_user_requests.remove(&request)
-                        {
+                        if let Some(inflight) = self.inflight_user_requests.remove(&request) {
                             self.remember_filter_server(FilterDataKind::Filters, block_hash, peer);
-                            let _ = responder.send(NodeResponse::CFilters(filters));
+                            let _ = inflight.responder.send(NodeResponse::CFilters(filters));
                         }
                     }
                 } else {
@@ -773,25 +775,26 @@ where
                 Ok(None)
             }
             PeerMessages::CFCheckpt(checkpoint) => {
-                let request = self.inflight_user_requests.iter().find_map(
-                    |(request, (request_peer, _, _))| match request {
+                let request = self
+                    .inflight_user_requests
+                    .iter()
+                    .find_map(|(request, inflight)| match request {
                         UserRequest::GetCFCheckpt { stop_hash }
-                            if *stop_hash == checkpoint.stop_hash && *request_peer == peer =>
+                            if *stop_hash == checkpoint.stop_hash && inflight.peer == peer =>
                         {
                             Some(request.clone())
                         }
                         _ => None,
-                    },
-                );
+                    });
 
                 if let Some(request) = request {
-                    if let Some((_, _, responder)) = self.inflight_user_requests.remove(&request) {
+                    if let Some(inflight) = self.inflight_user_requests.remove(&request) {
                         self.remember_filter_server(
                             FilterDataKind::Checkpoints,
                             checkpoint.stop_hash,
                             peer,
                         );
-                        let _ = responder.send(NodeResponse::CFCheckpt(checkpoint));
+                        let _ = inflight.responder.send(NodeResponse::CFCheckpt(checkpoint));
                     }
                 } else {
                     // Most likely the tail of a request that timed out: a batch is up to
@@ -852,30 +855,48 @@ where
         self.increase_banscore(peer, self.max_banscore.div_ceil(2))
     }
 
-    /// Fails every user request waiting on `peer`, so the caller retries right away instead of
+    /// How many times a user request is moved to another peer when the one we asked leaves. Some
+    /// requests make peers leave, such as asking a pruned node for an old block, and must not go
+    /// through all of our peers.
+    pub(crate) const MAX_USER_REQUEST_RETRIES: u8 = 3;
+
+    /// Sends every user request waiting on `peer`, which just left, to another peer. If there is
+    /// none, or this happened too many times, the caller gets an error right away instead of
     /// waiting out the request timeout for a reply that can't come anymore.
-    fn fail_user_requests_of(&mut self, peer: u32) {
+    ///
+    /// Must be called after removing the peer, so it can't be picked again.
+    fn reissue_user_requests_of(&mut self, peer: u32) {
         // Whether or not it still owed us something: peers come and go for as long as we run.
         self.last_filter_progress.remove(&peer);
 
         let orphaned = self
             .inflight_user_requests
             .iter()
-            .filter(|(_, (request_peer, _, _))| *request_peer == peer)
+            .filter(|(_, inflight)| inflight.peer == peer)
             .map(|(request, _)| request.clone())
             .collect::<Vec<_>>();
 
         for request in orphaned {
-            debug!("Peer {peer} left with a pending user request: {request:?}");
             self.inflight_filter_batches.remove(&request);
+            let Some(inflight) = self.inflight_user_requests.remove(&request) else {
+                continue;
+            };
+
             // Dropping the responder is what reports the failure.
-            self.inflight_user_requests.remove(&request);
+            if inflight.responder.is_closed() {
+                continue;
+            }
+            if inflight.retries >= Self::MAX_USER_REQUEST_RETRIES {
+                debug!("Giving up on user request {request:?}: too many peers left");
+                continue;
+            }
+
+            debug!("Peer {peer} left with a pending user request, asking another: {request:?}");
+            self.send_user_request(request, inflight.responder, inflight.retries + 1);
         }
     }
 
     pub(crate) fn handle_disconnection(&mut self, peer: u32, idx: usize) -> Result<(), WireError> {
-        self.fail_user_requests_of(peer);
-
         if let Some(p) = self.peers.remove(&peer) {
             if p.kind.is_long_lived() && p.state == PeerStatus::Ready {
                 info!("Peer disconnected: {peer}");
@@ -919,10 +940,7 @@ where
             v.retain(|&id| id != peer);
         }
 
-        // User requests have no automatic retry. Dropping their response senders
-        // gives callers an error instead of leaving them waiting for this peer.
-        self.inflight_user_requests
-            .retain(|_, (requested_peer, _, _)| *requested_peer != peer);
+        self.reissue_user_requests_of(peer);
 
         let inflight = self
             .inflight
@@ -1127,7 +1145,8 @@ where
         let timed_out_user_requests = self
             .inflight_user_requests
             .iter()
-            .filter(|(request, (peer, sent_at, _))| {
+            .filter(|(request, inflight)| {
+                let (peer, sent_at) = (&inflight.peer, &inflight.sent_at);
                 // For filter batches, a peer that keeps delivering is alive (see
                 // `last_filter_progress`).
                 let last_activity = match request {
@@ -1147,13 +1166,13 @@ where
             .collect::<Vec<_>>();
 
         for request in timed_out_user_requests {
-            let Some((peer, _, responder)) = self.inflight_user_requests.remove(&request) else {
+            // Removing it drops the responder, which is what reports the failure.
+            let Some(inflight) = self.inflight_user_requests.remove(&request) else {
                 continue;
             };
             self.inflight_filter_batches.remove(&request);
             debug!("User request timed out: {request:?}");
-            try_and_log!(self.increase_banscore(peer, 1));
-            drop(responder);
+            try_and_log!(self.increase_banscore(inflight.peer, 1));
         }
 
         retry_error.map_or(Ok(()), Err)
@@ -1343,36 +1362,40 @@ where
             // One sample per batch, taken on its first filter: the rest of the batch streams in
             // over seconds, and a batch queued behind others on the same peer only starts when
             // the previous one ends. Anything else makes serving us filters look like slowness.
-            PeerMessages::BlockFilter((block_hash, _)) => self
-                .inflight_user_requests
-                .iter()
-                .find_map(|(request, (request_peer, sent_at, _))| match request {
-                    UserRequest::GetCFilters { block_hashes, .. }
-                        if block_hashes.first() == Some(block_hash) && *request_peer == peer =>
-                    {
-                        let progress = self.last_filter_progress.get(&peer).copied();
-                        Some(progress.map_or(*sent_at, |progress| progress.max(*sent_at)))
-                    }
-                    _ => None,
-                })?,
+            PeerMessages::BlockFilter((block_hash, _)) => {
+                self.inflight_user_requests.iter().find_map(
+                    |(request, inflight)| match request {
+                        UserRequest::GetCFilters { block_hashes, .. }
+                            if block_hashes.first() == Some(block_hash)
+                                && inflight.peer == peer =>
+                        {
+                            let progress = self.last_filter_progress.get(&peer).copied();
+                            Some(progress.map_or(inflight.sent_at, |progress| {
+                                progress.max(inflight.sent_at)
+                            }))
+                        }
+                        _ => None,
+                    },
+                )?
+            }
 
             PeerMessages::CFHeaders(headers) => self.inflight_user_requests.iter().find_map(
-                |(request, (request_peer, sent_at, _))| match request {
+                |(request, inflight)| match request {
                     UserRequest::GetCFilterHeaders { stop_hash, .. }
-                        if *stop_hash == headers.stop_hash && *request_peer == peer =>
+                        if *stop_hash == headers.stop_hash && inflight.peer == peer =>
                     {
-                        Some(*sent_at)
+                        Some(inflight.sent_at)
                     }
                     _ => None,
                 },
             )?,
 
             PeerMessages::CFCheckpt(checkpoint) => self.inflight_user_requests.iter().find_map(
-                |(request, (request_peer, sent_at, _))| match request {
+                |(request, inflight)| match request {
                     UserRequest::GetCFCheckpt { stop_hash }
-                        if *stop_hash == checkpoint.stop_hash && *request_peer == peer =>
+                        if *stop_hash == checkpoint.stop_hash && inflight.peer == peer =>
                     {
-                        Some(*sent_at)
+                        Some(inflight.sent_at)
                     }
                     _ => None,
                 },
