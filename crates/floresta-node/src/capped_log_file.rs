@@ -4,9 +4,11 @@
 
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::fs::remove_file;
 use std::fs::rename;
 use std::io;
-use std::io::Read;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
@@ -24,13 +26,14 @@ pub(crate) struct CappedLogFile {
     file: File,
     len: u64,
     max_len: u64,
+    at_line_start: bool,
 }
 
 impl CappedLogFile {
     /// Opens the log at `path`, creating it if needed.
     ///
-    /// A log already over `max_len`, written before there was a limit, is cut down to its last
-    /// `max_len` bytes.
+    /// A log already over `max_len`, written before there was a limit, is cut down to the whole
+    /// lines in its last `max_len` bytes, or to nothing if those can't be copied.
     pub(crate) fn open(path: impl Into<PathBuf>, max_len: u64) -> io::Result<Self> {
         let path = path.into();
         let mut old_path = path.clone().into_os_string();
@@ -44,9 +47,15 @@ impl CappedLogFile {
             old_path,
             file,
             max_len,
+            at_line_start: true,
         };
         if log.len > max_len {
-            log.move_tail_to_old()?;
+            if log.copy_tail_to_old().is_err() {
+                // Most likely the disk is full, which is when the space matters the most. Don't
+                // leave part of a copy behind either.
+                let _ = remove_file(&log.old_path);
+            }
+            log.clear()?;
         }
 
         Ok(log)
@@ -56,16 +65,19 @@ impl CappedLogFile {
         OpenOptions::new().create(true).append(true).open(path)
     }
 
-    /// Keeps the last `max_len` bytes in the old file and empties the current one.
-    fn move_tail_to_old(&mut self) -> io::Result<()> {
+    /// Copies the whole lines in the last `max_len` bytes to the old file.
+    ///
+    /// The line that is cut is left out: whoever hides private data in a line may not recognize
+    /// what is left of it.
+    fn copy_tail_to_old(&self) -> io::Result<()> {
         let mut current = File::open(&self.path)?;
-        current.seek(SeekFrom::Start(self.len - self.max_len))?;
-        io::copy(
-            &mut current.take(self.max_len),
-            &mut File::create(&self.old_path)?,
-        )?;
+        // One byte earlier, so a line that starts right at the limit is kept
+        current.seek(SeekFrom::Start(self.len - self.max_len - 1))?;
+        let mut current = BufReader::new(current);
+        current.skip_until(b'\n')?;
 
-        self.clear()
+        io::copy(&mut current, &mut File::create(&self.old_path)?)?;
+        Ok(())
     }
 
     fn clear(&mut self) -> io::Result<()> {
@@ -75,9 +87,13 @@ impl CappedLogFile {
     }
 
     fn rotate(&mut self) -> io::Result<()> {
-        if rename(&self.path, &self.old_path).is_err() {
+        match rename(&self.path, &self.old_path) {
+            Ok(()) => {}
+            // It was already moved, but a new one couldn't be opened, or someone removed it.
+            // Either way, there is nothing to move: start a new one.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             // Losing the log is better than filling the disk
-            return self.clear();
+            Err(_) => return self.clear(),
         }
 
         self.file = Self::open_append(&self.path)?;
@@ -88,13 +104,18 @@ impl CappedLogFile {
 
 impl Write for CappedLogFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // Each call carries whole lines, so a line is never split between the two files
-        if self.len > 0 && self.len + buf.len() as u64 > self.max_len {
+        // A call carries whole lines, unless it is the rest of a short write. That one stays with
+        // the start of its line, so that no line is split between the two files.
+        let is_full = self.len + buf.len() as u64 > self.max_len;
+        if self.len > 0 && self.at_line_start && is_full {
             self.rotate()?;
         }
 
         let written = self.file.write(buf)?;
         self.len += written as u64;
+        if written > 0 {
+            self.at_line_start = buf[written - 1] == b'\n';
+        }
         Ok(written)
     }
 
@@ -143,16 +164,60 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_log_is_cut_to_its_tail() {
+    fn an_oversized_log_is_cut_to_the_whole_lines_of_its_tail() {
+        // The limit falls inside "long line", then right at the start of "last line"
+        for max_len in [15, 10] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("debug.log");
+            fs::write(&path, "a very long line\nlast line\n").unwrap();
+
+            let mut log = CappedLogFile::open(&path, max_len).unwrap();
+            log.write_all(b"new\n").unwrap();
+
+            assert_eq!(read(dir.path(), "debug.log.1"), "last line\n");
+            assert_eq!(read(dir.path(), "debug.log"), "new\n");
+        }
+    }
+
+    #[test]
+    fn an_oversized_log_is_emptied_even_if_its_tail_cannot_be_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("debug.log");
-        fs::write(&path, "a very long log\nlast line\n").unwrap();
+        fs::write(&path, "a very long line\nlast line\n").unwrap();
+        // Makes creating the old file fail
+        fs::create_dir(dir.path().join("debug.log.1")).unwrap();
 
         let mut log = CappedLogFile::open(&path, 10).unwrap();
         log.write_all(b"new\n").unwrap();
 
-        assert_eq!(read(dir.path(), "debug.log.1"), "last line\n");
         assert_eq!(read(dir.path(), "debug.log"), "new\n");
+    }
+
+    #[test]
+    fn a_missing_log_does_not_cost_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = CappedLogFile::open(dir.path().join("debug.log"), 6).unwrap();
+
+        // As if opening the new file had failed after the last one was moved
+        log.write_all(b"one..\n").unwrap();
+        fs::rename(dir.path().join("debug.log"), dir.path().join("debug.log.1")).unwrap();
+        log.write_all(b"two..\n").unwrap();
+
+        assert_eq!(read(dir.path(), "debug.log.1"), "one..\n");
+        assert_eq!(read(dir.path(), "debug.log"), "two..\n");
+    }
+
+    #[test]
+    fn the_rest_of_a_line_stays_with_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = CappedLogFile::open(dir.path().join("debug.log"), 6).unwrap();
+
+        for part in ["one", " more\n", "two\n"] {
+            log.write_all(part.as_bytes()).unwrap();
+        }
+
+        assert_eq!(read(dir.path(), "debug.log.1"), "one more\n");
+        assert_eq!(read(dir.path(), "debug.log"), "two\n");
     }
 
     #[test]
