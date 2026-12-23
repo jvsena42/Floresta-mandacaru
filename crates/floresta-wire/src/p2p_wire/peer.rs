@@ -96,10 +96,16 @@ const ADDRV2_MESSAGE_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a node must wait to send another inv
 const INV_MESSAGE_INTERVAL: Duration = Duration::from_secs(30); // 30 seconds
 
-/// How many messages/sec a peer is allowed to send.
+/// How many messages/sec a peer is allowed to send over time.
 ///
-/// If a peer sends more than this, we disconnect it.
-const MAX_MSGS_PER_SEC: u64 = 10_000;
+/// If a peer keeps sending more than this, we disconnect it. See [`MessageRateLimiter`].
+const MAX_MSGS_PER_SEC: u32 = 10_000;
+
+/// How many messages a peer may send at once, on top of [`MAX_MSGS_PER_SEC`].
+///
+/// This is far more than we ever ask of one peer, and leaves room for messages that piled up
+/// while we weren't reading. It doesn't grow with the age of the connection.
+const MAX_MSGS_BURST: u32 = 50_000;
 
 /// The version for BIP158 basic filter type.
 const BASIC_FILTER_VERSION: u8 = 0;
@@ -145,6 +151,36 @@ pub struct PeerTimeouts {
 
     /// How often the peer loop wakes up to re-check the deadlines above.
     pub request_poll_interval: Duration,
+}
+
+/// Tells when a peer sends messages faster than we allow.
+///
+/// Each message uses up `1 / MAX_MSGS_PER_SEC` seconds of the peer's time. A peer that sends faster
+/// than that runs ahead of the clock, and may be at most [`MAX_MSGS_BURST`] messages ahead. A quiet
+/// peer never falls behind the clock, so it can't save up quiet time to send a larger burst later.
+#[derive(Debug)]
+struct MessageRateLimiter {
+    /// The time used up by the messages received so far.
+    used_until: Instant,
+}
+
+impl MessageRateLimiter {
+    /// How much time one message uses up.
+    const TIME_PER_MESSAGE: Duration =
+        Duration::from_nanos(1_000_000_000 / MAX_MSGS_PER_SEC as u64);
+
+    /// How far ahead of the clock a peer may be.
+    const MAX_AHEAD: Duration = Self::TIME_PER_MESSAGE.saturating_mul(MAX_MSGS_BURST);
+
+    fn new(now: Instant) -> Self {
+        Self { used_until: now }
+    }
+
+    /// Counts a message read at `time`. Returns whether the peer is still within the limit.
+    fn allows_message(&mut self, time: Instant) -> bool {
+        self.used_until = self.used_until.max(time) + Self::TIME_PER_MESSAGE;
+        self.used_until.duration_since(time) <= Self::MAX_AHEAD
+    }
 }
 
 impl Default for PeerTimeouts {
@@ -198,7 +234,7 @@ pub struct Peer<T: AsyncWrite + Unpin + Send + Sync> {
     time_offset: i64,
     user_agent: String,
     messages: u64,
-    start_time: Instant,
+    rate_limiter: MessageRateLimiter,
     last_message: Instant,
     last_addrv2: Instant,
     last_inv: Instant,
@@ -397,22 +433,6 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
                 self.write(NetworkMessage::Ping(nonce)).await?;
             }
 
-            // divide the number of messages by the number of seconds we've been connected,
-            // if it's more than 10 msg/sec, this peer is sending us too many messages, and we should
-            // disconnect.
-            let msg_sec = self
-                .messages
-                .checked_div(Instant::now().duration_since(self.start_time).as_secs())
-                .unwrap_or(0);
-
-            if msg_sec > MAX_MSGS_PER_SEC {
-                error!(
-                    "Peer {} is sending us too many messages, disconnecting",
-                    self.id
-                );
-                return Err(PeerError::TooManyMessages);
-            }
-
             if let State::SentVersion(when) = self.state {
                 if Instant::now().duration_since(when) > self.timeouts.handshake_timeout {
                     return Err(PeerError::UnexpectedMessage);
@@ -537,6 +557,14 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
     ) -> Result<()> {
         self.last_message = time;
         self.messages += 1;
+
+        if !self.rate_limiter.allows_message(time) {
+            error!(
+                "Peer {} is sending us too many messages, disconnecting",
+                self.id
+            );
+            return Err(PeerError::TooManyMessages);
+        }
 
         debug!("Received {} from peer {}", message.command(), self.id);
         match self.state {
@@ -820,7 +848,7 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
             services: ServiceFlags::NONE,
             time_offset: 0,
             messages: 0,
-            start_time: Instant::now(),
+            rate_limiter: MessageRateLimiter::new(Instant::now()),
             user_agent: "".into(),
             state: State::None,
             send_headers: false,
@@ -1033,6 +1061,9 @@ mod tests {
     use crate::node::NodeNotification;
     use crate::node::NodeRequest;
     use crate::p2p_wire::peer::BASIC_FILTER_VERSION;
+    use crate::p2p_wire::peer::MAX_MSGS_BURST;
+    use crate::p2p_wire::peer::MAX_MSGS_PER_SEC;
+    use crate::p2p_wire::peer::MessageRateLimiter;
     use crate::p2p_wire::peer::Peer;
     use crate::p2p_wire::peer::PeerError;
     use crate::p2p_wire::peer::PeerMessages;
@@ -1098,7 +1129,7 @@ mod tests {
             shutdown: false,
             last_ping: Some(Instant::now()),
             user_agent: "/Mock-Peer:0.0.0/".into(),
-            start_time: Instant::now(),
+            rate_limiter: MessageRateLimiter::new(Instant::now()),
             blocks_only: true,
             last_addrv2: Instant::now(),
             last_message: Instant::now(),
@@ -1209,6 +1240,85 @@ mod tests {
 
         // Prevents those channels from being dropped, so we don't get a `Channel` error
         drop(node_receiver);
+    }
+
+    #[test]
+    fn test_rate_limiter_allows_the_maximum_rate_forever() {
+        let start = Instant::now();
+        let mut limiter = MessageRateLimiter::new(start);
+
+        // A full minute at exactly the maximum rate
+        for i in 0..MAX_MSGS_PER_SEC * 60 {
+            let time = start + MessageRateLimiter::TIME_PER_MESSAGE * i;
+            assert!(limiter.allows_message(time), "refused message {i}");
+        }
+    }
+
+    #[test]
+    fn test_rate_limiter_refuses_a_sustained_excess() {
+        let start = Instant::now();
+        let mut limiter = MessageRateLimiter::new(start);
+
+        // At twice the maximum rate, half of each message is paid for by the time that passes
+        let refused_at = (0..MAX_MSGS_BURST * 4).find(|i| {
+            let time = start + MessageRateLimiter::TIME_PER_MESSAGE / 2 * *i;
+            !limiter.allows_message(time)
+        });
+        let refused_at = refused_at.expect("never refused a message");
+        assert!(refused_at.abs_diff(MAX_MSGS_BURST * 2) <= 2, "{refused_at}");
+    }
+
+    #[test]
+    fn test_rate_limiter_burst_does_not_grow_with_quiet_time() {
+        for quiet in [0, 1, 60, 24 * 60 * 60].map(Duration::from_secs) {
+            let start = Instant::now();
+            let mut limiter = MessageRateLimiter::new(start);
+            assert!(limiter.allows_message(start));
+
+            // Leave the first message's time behind, so that every round starts from zero
+            let flood = start + MessageRateLimiter::TIME_PER_MESSAGE + quiet;
+            let allowed = (0..MAX_MSGS_BURST * 2)
+                .take_while(|_| limiter.allows_message(flood))
+                .count();
+            assert_eq!(allowed, MAX_MSGS_BURST as usize, "after {quiet:?} quiet");
+        }
+    }
+
+    #[tokio::test]
+    /// The limit used to be an average over the whole connection, so a peer that had been quiet
+    /// for an hour could send 36 million messages at once.
+    async fn test_quiet_peer_is_disconnected_when_it_floods() {
+        let SetupData {
+            peer,
+            mut actor_sender,
+            node_receiver,
+            node_sender,
+        } = create_peer();
+        let address = peer.address.clone();
+
+        send_to_peer(
+            &mut actor_sender,
+            peer_utils::build_version_message("/Floresta-test:0.0.0/".into(), 0, &address),
+        );
+        send_to_peer(&mut actor_sender, NetworkMessage::Verack);
+
+        let flood = Instant::now() + Duration::from_secs(60 * 60);
+        for nonce in 0..u64::from(MAX_MSGS_BURST) + 1 {
+            actor_sender
+                .send(ReaderMessage::Message(NetworkMessage::Ping(nonce), flood))
+                .unwrap();
+        }
+
+        let err = tokio::time::timeout(Duration::from_secs(30), peer.read_loop())
+            .await
+            .expect("the peer wasn't disconnected")
+            .map(|_| ())
+            .unwrap_err();
+        assert!(matches!(err, PeerError::TooManyMessages), "got {err:?}");
+
+        // Prevents those channels from being dropped, so we don't get a `Channel` error
+        drop(node_receiver);
+        drop(node_sender);
     }
 
     #[tokio::test]

@@ -55,7 +55,8 @@ SEQUENCE_FINAL = (
 )
 
 MAX_PROTOCOL_MESSAGE_LENGTH = 5000000  # Maximum length of incoming protocol messages
-MAX_MSG_PER_SECOND = 10000
+MAX_MSG_PER_SECOND = 10000  # Messages per second a peer may keep sending to florestad
+MAX_MSG_BURST = 50000  # Messages a peer may send to florestad at once
 MAX_HEADERS_RESULTS = 2000  # Number of headers sent in one getheaders result
 MAX_INV_SIZE = 50000  # Maximum number of entries in an 'inv' protocol message
 
