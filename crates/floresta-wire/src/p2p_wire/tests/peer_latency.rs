@@ -23,6 +23,7 @@ mod tests {
     use crate::address_man::ReachableNetworks;
     use crate::node::ConnectionKind;
     use crate::node::InflightRequests;
+    use crate::node::InflightUserRequest;
     use crate::node::NodeRequest;
     use crate::node::PeerStatus;
     use crate::node::UtreexoNode;
@@ -30,6 +31,7 @@ mod tests {
     use crate::node::running_ctx::RunningNode;
     use crate::node::sync_ctx::SyncNode;
     use crate::node_context::NodeContext;
+    use crate::node_handle::NodeResponse;
     use crate::node_handle::UserRequest;
     use crate::p2p_wire::peer::PeerMessages;
     use crate::p2p_wire::tests::utils::PeerData;
@@ -373,8 +375,15 @@ mod tests {
         node.inflight
             .insert(fresh_request.clone(), (0, Instant::now()));
         let (sender, mut user_reply) = oneshot::channel();
-        node.inflight_user_requests
-            .insert(UserRequest::Block(hash), (0, Instant::now(), sender));
+        node.inflight_user_requests.insert(
+            UserRequest::Block(hash),
+            InflightUserRequest {
+                peer: 0,
+                sent_at: Instant::now(),
+                retries: 0,
+                responder: sender,
+            },
+        );
         node.check_for_timeout().unwrap();
         assert!(matches!(
             messages.try_recv().unwrap(),
@@ -383,7 +392,11 @@ mod tests {
         assert!(!node.peers.contains_key(&0));
         assert_eq!(
             user_reply.try_recv().unwrap_err(),
-            oneshot::error::TryRecvError::Closed
+            oneshot::error::TryRecvError::Empty
+        );
+        assert_eq!(
+            node.inflight_user_requests[&UserRequest::Block(hash)].peer,
+            1
         );
         assert_eq!(node.inflight.len(), 3);
         assert!(
@@ -416,14 +429,21 @@ mod tests {
         assert_eq!(node.inflight, retried);
         assert!(!node.blocks.contains_key(&hash));
 
-        // The replacement's reply is accepted and doesn't receive any banscore
-        let message = node
-            .handle_peer_msg_common(PeerMessages::Block(block), 1)
-            .unwrap();
-        let Some(PeerMessages::Block(block)) = message else {
-            panic!("the requested block should reach the block handler");
-        };
-        node.request_block_proof(block, 1).unwrap();
+        // The replacement was asked for the block twice, by us and by the user, so it replies twice.
+        // Both replies are accepted and it doesn't receive any banscore.
+        for _ in 0..2 {
+            let message = node
+                .handle_peer_msg_common(PeerMessages::Block(block.clone()), 1)
+                .unwrap();
+            let Some(PeerMessages::Block(block)) = message else {
+                panic!("the requested block should reach the block handler");
+            };
+            node.request_block_proof(block, 1).unwrap();
+        }
+        assert!(matches!(
+            user_reply.try_recv().unwrap(),
+            NodeResponse::Block(Some(_))
+        ));
         assert!(!node.inflight.contains_key(&request));
         assert!(node.inflight.contains_key(&fresh_request));
         assert!(node.blocks.contains_key(&hash));

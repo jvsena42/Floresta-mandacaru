@@ -11,6 +11,7 @@ use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
+use super::InflightUserRequest;
 use super::NodeRequest;
 use super::UtreexoNode;
 use crate::block_proof::Bitmap;
@@ -64,53 +65,43 @@ where
             return;
         }
 
-        if self.inflight.len() >= RunningNode::MAX_INFLIGHT_REQUESTS {
+        // Requests are tracked by value. If nobody waits for the identical one in flight anymore,
+        // its reply is as good for the newcomer, which would otherwise fail until it times out.
+        // With a live caller, taking it over would orphan that caller, so fail the newcomer.
+        if let Some(inflight) = self.inflight_user_requests.get_mut(&user_req) {
+            if inflight.responder.is_closed() {
+                debug!("Taking over the abandoned user request {user_req:?}");
+                inflight.responder = responder;
+            } else {
+                debug!("Dropping user request {user_req:?}: an identical one is in flight");
+            }
             return;
         }
 
-        // Requests are tracked by value. Overwriting the entry of an identical one would orphan
-        // its responder and hand its replies to the wrong batch, so fail the newcomer instead.
-        if self.inflight_user_requests.contains_key(&user_req) {
-            debug!("Dropping user request {user_req:?}: an identical one is in flight");
+        if self.inflight.len() >= RunningNode::MAX_INFLIGHT_REQUESTS {
             return;
         }
 
         debug!("Performing user request {user_req:?}");
 
-        let req = match user_req {
+        match user_req {
             UserRequest::Config => {
                 let config = self.common.config.clone();
                 let _ = responder.send(NodeResponse::Config(config));
-
-                return;
             }
 
             UserRequest::Ping => {
                 self.broadcast_to_peers(NodeRequest::Ping);
                 let _ = responder.send(NodeResponse::Ping(true));
-
-                return;
             }
-
-            UserRequest::Block(block_hash) => {
-                NodeRequest::GetBlock(vec![block_hash], WitnessMode::Full)
-            }
-
-            UserRequest::UtreexoProof(block_hash) => {
-                NodeRequest::GetBlockProof((block_hash, Bitmap::default(), Bitmap::default()))
-            }
-
-            UserRequest::MempoolTransaction(txid) => NodeRequest::MempoolTransaction(txid),
 
             UserRequest::GetPeerInfo => {
                 self.handle_get_peer_info(responder);
-                return;
             }
 
             UserRequest::GetConnectionCount => {
                 let count = self.connected_peers();
                 let _ = responder.send(NodeResponse::GetConnectionCount(count));
-                return;
             }
 
             UserRequest::Add((addr, v2transport)) => {
@@ -126,7 +117,6 @@ where
                 };
 
                 let _ = responder.send(node_response);
-                return;
             }
 
             UserRequest::Remove(addr) => {
@@ -142,7 +132,6 @@ where
                 };
 
                 let _ = responder.send(node_response);
-                return;
             }
 
             UserRequest::Onetry((addr, v2transport)) => {
@@ -159,7 +148,6 @@ where
                 };
 
                 let _ = responder.send(node_response);
-                return;
             }
 
             UserRequest::Disconnect(addr) => {
@@ -175,13 +163,11 @@ where
                 };
 
                 let _ = responder.send(node_response);
-                return;
             }
 
             UserRequest::GetAddrManInfo => {
                 let info = self.address_man.get_connection_stats();
                 let _ = responder.send(NodeResponse::GetAddrManInfo(info));
-                return;
             }
 
             UserRequest::SendTransaction(transaction) => {
@@ -199,92 +185,115 @@ where
                 // Announce the transaction to our peers, broadcast from mempool if requested
                 self.broadcast_to_peers(NodeRequest::BroadcastTransaction(txid));
                 let _ = responder.send(NodeResponse::TransactionBroadcastResult(Ok(txid)));
-                return;
+            }
+
+            // Handled above, before any of the limits that apply to real requests.
+            UserRequest::ReportInvalidFilterData { .. } => {}
+
+            // The ones a peer has to answer
+            UserRequest::GetCFilters {
+                ref block_hashes, ..
+            } if block_hashes.is_empty() => {
+                let _ = responder.send(NodeResponse::CFilters(Vec::new()));
+            }
+
+            UserRequest::Block(_)
+            | UserRequest::UtreexoProof(_)
+            | UserRequest::MempoolTransaction(_) => {
+                self.send_user_request(user_req, responder, 0);
+            }
+
+            UserRequest::GetCFilterHeaders { .. }
+            | UserRequest::GetCFilters { .. }
+            | UserRequest::GetCFCheckpt { .. } => {
+                self.wants_compact_filters = true;
+                self.send_user_request(user_req, responder, 0);
+            }
+        }
+    }
+
+    /// The message that asks a peer for what `user_req` wants, and the service that peer needs.
+    /// `None` for requests that we answer ourselves.
+    fn peer_request_for(user_req: &UserRequest) -> Option<(NodeRequest, ServiceFlags)> {
+        let request = match user_req {
+            UserRequest::Block(block_hash) => (
+                NodeRequest::GetBlock(vec![*block_hash], WitnessMode::Full),
+                ServiceFlags::NONE,
+            ),
+
+            UserRequest::UtreexoProof(block_hash) => (
+                NodeRequest::GetBlockProof((*block_hash, Bitmap::default(), Bitmap::default())),
+                ServiceFlags::NONE,
+            ),
+
+            UserRequest::MempoolTransaction(txid) => {
+                (NodeRequest::MempoolTransaction(*txid), ServiceFlags::NONE)
             }
 
             UserRequest::GetCFilterHeaders {
                 start_height,
                 stop_hash,
-            } => {
-                self.wants_compact_filters = true;
-                let req = NodeRequest::GetCFHeaders {
-                    start_height,
-                    stop_hash,
-                };
-
-                match self.send_to_fast_peer(req, ServiceFlags::COMPACT_FILTERS) {
-                    Ok(peer) => {
-                        self.inflight_user_requests
-                            .insert(user_req, (peer, Instant::now(), responder));
-                    }
-                    Err(error) => {
-                        debug!(
-                            "Dropping user request {user_req:?}: no peer to send it to ({error:?})"
-                        )
-                    }
-                }
-
-                return;
-            }
+            } => (
+                NodeRequest::GetCFHeaders {
+                    start_height: *start_height,
+                    stop_hash: *stop_hash,
+                },
+                ServiceFlags::COMPACT_FILTERS,
+            ),
 
             UserRequest::GetCFilters {
                 start_height,
-                ref block_hashes,
-            } => {
-                self.wants_compact_filters = true;
-                let Some(stop_hash) = block_hashes.last().copied() else {
-                    let _ = responder.send(NodeResponse::CFilters(Vec::new()));
-                    return;
-                };
-                let request = NodeRequest::GetFilter((stop_hash, start_height));
-                match self.send_to_fast_peer(request, ServiceFlags::COMPACT_FILTERS) {
-                    Ok(peer) => {
-                        self.inflight_filter_batches
-                            .insert(user_req.clone(), Vec::with_capacity(block_hashes.len()));
-                        self.inflight_user_requests
-                            .insert(user_req, (peer, Instant::now(), responder));
-                    }
-                    Err(error) => {
-                        debug!(
-                            "Dropping user request {user_req:?}: no peer to send it to ({error:?})"
-                        )
-                    }
-                }
+                block_hashes,
+            } => (
+                NodeRequest::GetFilter((*block_hashes.last()?, *start_height)),
+                ServiceFlags::COMPACT_FILTERS,
+            ),
 
-                return;
-            }
+            UserRequest::GetCFCheckpt { stop_hash } => (
+                NodeRequest::GetCFCheckpt(*stop_hash),
+                ServiceFlags::COMPACT_FILTERS,
+            ),
 
-            // Handled above, before any of the limits that apply to real requests.
-            UserRequest::ReportInvalidFilterData { .. } => return,
+            _ => return None,
+        };
 
-            UserRequest::GetCFCheckpt { stop_hash } => {
-                self.wants_compact_filters = true;
-                let request = NodeRequest::GetCFCheckpt(stop_hash);
-                match self.send_to_fast_peer(request, ServiceFlags::COMPACT_FILTERS) {
-                    Ok(peer) => {
-                        self.inflight_user_requests
-                            .insert(user_req, (peer, Instant::now(), responder));
-                    }
-                    Err(error) => {
-                        debug!(
-                            "Dropping user request {user_req:?}: no peer to send it to ({error:?})"
-                        )
-                    }
-                }
+        Some(request)
+    }
 
+    /// Asks a peer for what `user_req` wants and keeps track of it until the reply arrives. If no
+    /// peer can take it, `responder` is dropped, which tells the caller that it failed.
+    pub(crate) fn send_user_request(
+        &mut self,
+        user_req: UserRequest,
+        responder: oneshot::Sender<NodeResponse>,
+        retries: u8,
+    ) {
+        let Some((request, service)) = Self::peer_request_for(&user_req) else {
+            return;
+        };
+
+        let peer = match self.send_to_fast_peer(request, service) {
+            Ok(peer) => peer,
+            Err(error) => {
+                debug!("Dropping user request {user_req:?}: no peer to send it to ({error:?})");
                 return;
             }
         };
 
-        match self.send_to_fast_peer(req, ServiceFlags::NONE) {
-            Ok(peer) => {
-                self.inflight_user_requests
-                    .insert(user_req, (peer, Instant::now(), responder));
-            }
-            Err(error) => {
-                debug!("Dropping user request {user_req:?}: no peer to send it to ({error:?})")
-            }
+        if let UserRequest::GetCFilters { block_hashes, .. } = &user_req {
+            self.inflight_filter_batches
+                .insert(user_req.clone(), Vec::with_capacity(block_hashes.len()));
         }
+
+        self.inflight_user_requests.insert(
+            user_req,
+            InflightUserRequest {
+                peer,
+                sent_at: Instant::now(),
+                retries,
+                responder,
+            },
+        );
     }
 
     /// Check if this block request is made by a user through the user interface and answer it
@@ -304,7 +313,7 @@ where
         {
             debug!("answering user request for block {}", block.block_hash());
             request
-                .2
+                .responder
                 .send(NodeResponse::Block(Some(block)))
                 .map_err(|_| WireError::ResponseSendError)?;
 

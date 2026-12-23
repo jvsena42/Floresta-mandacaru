@@ -14,6 +14,7 @@ mod tests {
     use tokio::sync::oneshot::Receiver;
 
     use crate::node::InflightRequests;
+    use crate::node::InflightUserRequest;
     use crate::node::UtreexoNode;
     use crate::node::sync_ctx::SyncNode;
     use crate::node_handle::NodeResponse;
@@ -60,7 +61,12 @@ mod tests {
             let (tx, rx) = oneshot::channel::<NodeResponse>();
             node.inflight_user_requests.insert(
                 UserRequest::Block(block_hash),
-                (PEER_TEST, Instant::now(), tx),
+                InflightUserRequest {
+                    peer: PEER_TEST,
+                    sent_at: Instant::now(),
+                    retries: 0,
+                    responder: tx,
+                },
             );
 
             response = Some(rx);

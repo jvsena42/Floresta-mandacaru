@@ -171,6 +171,22 @@ pub(crate) enum InflightRequests {
     GetAddresses,
 }
 
+#[derive(Debug)]
+/// A [`UserRequest`] that a peer has yet to answer.
+pub(crate) struct InflightUserRequest {
+    /// The peer we asked.
+    pub(crate) peer: PeerId,
+
+    /// When we asked that peer.
+    pub(crate) sent_at: Instant,
+
+    /// How many peers left before answering, so we had to ask another one.
+    pub(crate) retries: u8,
+
+    /// Where the answer goes. Dropping it tells the caller that the request failed.
+    pub(crate) responder: oneshot::Sender<NodeResponse>,
+}
+
 #[derive(Debug, PartialEq, Clone, Copy, Serialize)]
 #[serde(rename_all = "kebab-case")]
 /// The kind of connection we see this peer as.
@@ -349,8 +365,7 @@ pub struct NodeCommon<Chain: ChainBackend> {
 
     // 5. Time and Event Tracking
     pub(crate) inflight: HashMap<InflightRequests, (u32, Instant)>,
-    pub(crate) inflight_user_requests:
-        HashMap<UserRequest, (u32, Instant, oneshot::Sender<NodeResponse>)>,
+    pub(crate) inflight_user_requests: HashMap<UserRequest, InflightUserRequest>,
     pub(crate) inflight_filter_batches: HashMap<UserRequest, Vec<BlockFilter>>,
 
     /// When each peer last delivered a filter of a batch we asked for. A batch is up to a hundred
