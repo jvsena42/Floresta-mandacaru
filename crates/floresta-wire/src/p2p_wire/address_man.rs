@@ -998,6 +998,8 @@ impl AddressMan {
                 .collect::<Vec<_>>();
 
             self.push_addresses(&peers);
+            // The periodic cleanup needs a long session, which some nodes never have
+            self.lift_expired_bans();
         }
 
         let anchors = read_to_string(datadir.join("anchors.json")).and_then(|anchors| {
@@ -1021,15 +1023,12 @@ impl AddressMan {
     /// or if we tried to connect to a peer and it failed in the past, but now it might be online
     /// again.
     pub fn rearrange_buckets(&mut self) {
+        self.lift_expired_bans();
+
         let now = Self::time_since_unix();
 
         for address in self.addresses.values_mut() {
             match address.state {
-                AddressState::Banned(ban_time) => {
-                    if ban_time < now {
-                        address.state = AddressState::NeverTried;
-                    }
-                }
                 AddressState::Tried(tried_time) => {
                     if tried_time + ASSUME_STALE < now {
                         address.state = AddressState::NeverTried;
@@ -1040,7 +1039,7 @@ impl AddressMan {
                         address.state = AddressState::NeverTried;
                     }
                 }
-                AddressState::Connected | AddressState::NeverTried => {}
+                AddressState::Connected | AddressState::NeverTried | AddressState::Banned(_) => {}
             }
         }
     }
@@ -1190,10 +1189,32 @@ impl AddressMan {
         self
     }
 
-    /// Bans an address for `duration` seconds, counting from now.
-    pub fn ban_address(&mut self, idx: usize, duration: u64) -> &mut Self {
-        let banned_until = Self::time_since_unix().saturating_add(duration);
+    /// How long we ban a peer for, in seconds
+    pub const BAN_TIME: u64 = 60 * 60 * 24;
+
+    /// Bans an address for [`Self::BAN_TIME`], counting from now.
+    pub fn ban_address(&mut self, idx: usize) -> &mut Self {
+        let banned_until = Self::time_since_unix() + Self::BAN_TIME;
         self.update_set_state(idx, AddressState::Banned(banned_until))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn address_state(&self, idx: usize) -> Option<AddressState> {
+        self.addresses.get(&idx).map(|address| address.state)
+    }
+
+    /// Makes addresses whose ban is over available again.
+    fn lift_expired_bans(&mut self) {
+        let now = Self::time_since_unix();
+        for address in self.addresses.values_mut() {
+            let AddressState::Banned(until) = address.state else {
+                continue;
+            };
+            // A ban that ends later than a new one would was set with the clock ahead
+            if until < now || until > now + Self::BAN_TIME {
+                address.state = AddressState::NeverTried;
+            }
+        }
     }
 
     /// Adds a peer to the list of peers known to have some service
@@ -2265,7 +2286,7 @@ mod test {
 
             address_man
                 .update_set_state(banned.id, AddressState::Connected)
-                .ban_address(banned.id, 86_400);
+                .ban_address(banned.id);
             let (id, _) = address_man
                 .get_address_to_connect(service, false)
                 .expect("the other address can be dialed");
@@ -2283,7 +2304,7 @@ mod test {
 
         let now = AddressMan::time_since_unix();
         address_man
-            .ban_address(banned.id, 86_400)
+            .ban_address(banned.id)
             .update_set_state(expired.id, AddressState::Banned(now - 1));
 
         address_man.rearrange_buckets();
@@ -2291,11 +2312,42 @@ mod test {
         let AddressState::Banned(until) = address_man.addresses[&banned.id].state else {
             panic!("the ban must survive the cleanup");
         };
-        assert!(until >= now + 86_400);
+        assert!(until >= now + AddressMan::BAN_TIME);
         assert_eq!(
             address_man.addresses[&expired.id].state,
             AddressState::NeverTried
         );
+    }
+
+    #[test]
+    fn test_expired_bans_are_lifted_at_startup() {
+        let datadir = tempfile::tempdir().unwrap();
+        let now = AddressMan::time_since_unix();
+        let states = [
+            AddressState::Banned(now + 60),
+            AddressState::Banned(now - 1),
+            // Set while the clock was ahead
+            AddressState::Banned(now + 10 * AddressMan::BAN_TIME),
+        ];
+
+        let mut before = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        for (byte, state) in (1..).zip(states) {
+            let mut address = tried_address(byte);
+            address.state = state;
+            before.push_addresses(&[address]);
+        }
+        before.dump_peers(&datadir).unwrap();
+
+        let mut after = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        after.start_addr_man(&datadir);
+        let banned: Vec<_> = after
+            .addresses
+            .values()
+            .filter(|address| matches!(address.state, AddressState::Banned(_)))
+            .map(|address| address.state)
+            .collect();
+        assert_eq!(after.addresses.len(), 3);
+        assert_eq!(banned, [states[0]]);
     }
 
     #[test]
