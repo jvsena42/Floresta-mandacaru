@@ -4,6 +4,7 @@ name: Fuzz Tests
 
 on:
   push:
+    branches: [master]
   pull_request:
 
 env:
