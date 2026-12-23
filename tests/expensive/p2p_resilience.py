@@ -247,9 +247,7 @@ class TestP2pResilience:
         self.log.info("Checking disconnection...")
         p2p.wait_for_disconnect()
         wait_until(
-            predicate=lambda: self.floresta_has_peer_count(
-                expected_peer_count=expected_peer_count
-            ),
+            predicate=lambda: self.floresta_has_peer_count(expected_peer_count),
             error_msg="Floresta node did not disconnect as expected",
         )
 
