@@ -17,6 +17,10 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::sync::oneshot;
 
+    use crate::address_man::AddressMan;
+    use crate::address_man::AddressState;
+    use crate::address_man::LocalAddress;
+    use crate::address_man::ReachableNetworks;
     use crate::node::ConnectionKind;
     use crate::node::InflightRequests;
     use crate::node::NodeRequest;
@@ -327,6 +331,26 @@ mod tests {
             assert_eq!(node.peers[&0].message_times.value(), Some(1.0));
             node.inflight.clear();
         }
+    }
+
+    #[tokio::test]
+    // Verifies that a misbehaving peer is still banned after the periodic address cleanup.
+    async fn test_banned_peer_stays_banned() {
+        let mut node = latency_node::<RunningNode>();
+        let mut address: LocalAddress = "8.8.8.8:8333".parse().unwrap();
+        address.set_services(ServiceFlags::WITNESS | ServiceFlags::NETWORK_LIMITED);
+        node.address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        node.address_man.push_addresses(&[address.clone()]);
+        node.peers.get_mut(&0).unwrap().address = address.clone();
+
+        node.increase_banscore(0, node.max_banscore).unwrap();
+        node.handle_disconnection(0, address.id).unwrap();
+        node.address_man.rearrange_buckets();
+
+        assert!(matches!(
+            node.address_man.address_state(address.id),
+            Some(AddressState::Banned(_))
+        ));
     }
 
     #[tokio::test]

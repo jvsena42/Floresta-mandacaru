@@ -68,9 +68,6 @@ pub trait NodeContext {
     /// Interval at which we rearrange our addresses
     const ADDRESS_REARRANGE_INTERVAL: u64 = 60 * 60; // 1 hour
 
-    /// How long we ban a peer for
-    const BAN_TIME: u64 = 60 * 60 * 24;
-
     /// How often we check if we haven't missed a block
     const BLOCK_CHECK_INTERVAL: u64 = 60 * 5; // 5 minutes
 

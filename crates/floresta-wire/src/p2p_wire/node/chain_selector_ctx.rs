@@ -264,10 +264,7 @@ where
                 self.disconnect_and_ban(peer)?;
 
                 let peer = self.peers.get(&peer).unwrap();
-                self.common.address_man.update_set_state(
-                    peer.address.id,
-                    AddressState::Banned(ChainSelector::BAN_TIME),
-                );
+                self.common.address_man.ban_address(peer.address.id);
             }
         }
 
@@ -984,10 +981,7 @@ where
     fn ban_peers_on_tip(&mut self, tip: BlockHash) -> Result<(), WireError> {
         for peer in self.common.peers.clone() {
             if self.context.tip_cache.get(&peer.0).copied().eq(&Some(tip)) {
-                self.address_man.update_set_state(
-                    peer.1.address.id,
-                    AddressState::Banned(ChainSelector::BAN_TIME),
-                );
+                self.address_man.ban_address(peer.1.address.id);
                 self.disconnect_and_ban(peer.0)?;
             }
         }

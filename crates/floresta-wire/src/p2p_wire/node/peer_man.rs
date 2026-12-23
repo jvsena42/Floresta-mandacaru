@@ -37,7 +37,6 @@ use crate::address_man::AddressState;
 use crate::address_man::LocalAddress;
 use crate::bitcoin_socket_addr::BitcoinSocketAddr;
 use crate::block_proof::Bitmap;
-use crate::node::running_ctx::RunningNode;
 use crate::node_context::NodeContext;
 use crate::node_context::PeerId;
 use crate::node_handle::FilterDataKind;
@@ -910,8 +909,7 @@ where
                         .update_set_state(idx, AddressState::Failed(now));
                 }
                 PeerStatus::Banned => {
-                    self.address_man
-                        .update_set_state(idx, AddressState::Banned(RunningNode::BAN_TIME));
+                    self.address_man.ban_address(idx);
                 }
             }
         }
@@ -985,7 +983,7 @@ where
         Ok(())
     }
 
-    /// Disconnects a peer and bans it for `T::BAN_TIME`.
+    /// Disconnects a peer and bans it for [`AddressMan::BAN_TIME`].
     pub(crate) fn disconnect_and_ban(&mut self, peer: PeerId) -> Result<(), WireError> {
         if let Some(peer) = self.peers.get_mut(&peer) {
             // Manual connections are exempt from being punished
