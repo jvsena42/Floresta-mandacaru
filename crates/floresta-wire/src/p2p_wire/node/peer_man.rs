@@ -910,8 +910,7 @@ where
                         .update_set_state(idx, AddressState::Failed(now));
                 }
                 PeerStatus::Banned => {
-                    self.address_man
-                        .update_set_state(idx, AddressState::Banned(RunningNode::BAN_TIME));
+                    self.address_man.ban_address(idx, T::BAN_TIME);
                 }
             }
         }

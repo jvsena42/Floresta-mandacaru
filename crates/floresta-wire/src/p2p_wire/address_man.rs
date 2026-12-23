@@ -71,7 +71,8 @@ pub enum AddressState {
     /// We tried this peer before, and had success at least once, so we know what to expect
     Tried(u64),
 
-    /// This peer misbehaved and we banned them
+    /// This peer misbehaved and we banned them until this time, in seconds since the Unix epoch.
+    /// Use [`AddressMan::ban_address`] to set it.
     Banned(u64),
 
     /// We are connected to this peer right now
@@ -1189,6 +1190,12 @@ impl AddressMan {
         self
     }
 
+    /// Bans an address for `duration` seconds, counting from now.
+    pub fn ban_address(&mut self, idx: usize, duration: u64) -> &mut Self {
+        let banned_until = Self::time_since_unix().saturating_add(duration);
+        self.update_set_state(idx, AddressState::Banned(banned_until))
+    }
+
     /// Adds a peer to the list of peers known to have some service
     fn add_peer_to_service(&mut self, idx: usize, service: ServiceFlags) {
         if let Some(peers) = self.peers_by_service.get_mut(&service) {
@@ -2258,13 +2265,37 @@ mod test {
 
             address_man
                 .update_set_state(banned.id, AddressState::Connected)
-                .update_set_state(banned.id, AddressState::Banned(86_400));
+                .ban_address(banned.id, 86_400);
             let (id, _) = address_man
                 .get_address_to_connect(service, false)
                 .expect("the other address can be dialed");
             assert_eq!(id, untried.id);
             assert_consistent(&address_man);
         }
+    }
+
+    #[test]
+    fn test_a_ban_lasts_until_it_expires() {
+        let mut address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        let banned = tried_address(1);
+        let expired = tried_address(2);
+        address_man.push_addresses(&[banned.clone(), expired.clone()]);
+
+        let now = AddressMan::time_since_unix();
+        address_man
+            .ban_address(banned.id, 86_400)
+            .update_set_state(expired.id, AddressState::Banned(now - 1));
+
+        address_man.rearrange_buckets();
+
+        let AddressState::Banned(until) = address_man.addresses[&banned.id].state else {
+            panic!("the ban must survive the cleanup");
+        };
+        assert!(until >= now + 86_400);
+        assert_eq!(
+            address_man.addresses[&expired.id].state,
+            AddressState::NeverTried
+        );
     }
 
     #[test]
