@@ -219,6 +219,11 @@ struct AddressCacheInner<D: AddressCacheDatabase> {
     /// Maps the script hash of a derived address to its derivation index. Not persisted,
     /// rebuilt in [`AddressCacheInner::new`].
     derived_index: HashMap<Hash, u32>,
+    /// Outputs of ours that a confirmed transaction we processed spends. A block may be
+    /// processed again without the one that spends its outputs, for example by a rescan that
+    /// only looks for some of our addresses, and must not credit them again. Not persisted:
+    /// rebuilt in [`AddressCacheInner::new`].
+    spent_outputs: HashSet<OutPoint>,
     /// Addresses derived past the horizon after a payment near it. They are followed from
     /// then on, but their history in blocks already processed is only found by a rescan (a
     /// running one takes them up from about where they were derived). They leave the queue
@@ -312,7 +317,9 @@ where
         let mut address_map = HashMap::new();
         let mut script_set = HashSet::new();
         let mut utxo_index = HashMap::new();
+        let mut spent_outputs = HashSet::new();
         for address in scripts {
+            spent_outputs.extend(Self::find_spent_outputs(&database, &address));
             for utxo in address.utxos.iter() {
                 utxo_index.insert(*utxo, address.script_hash);
             }
@@ -326,6 +333,7 @@ where
             script_set,
             utxo_index,
             derived_index: HashMap::new(),
+            spent_outputs,
             pending_rescan: Vec::new(),
         };
 
@@ -369,6 +377,40 @@ where
         }
 
         inner
+    }
+
+    /// The outputs paying `address` that a confirmed transaction in its history spends.
+    ///
+    /// Only its own history counts. A transaction may be cached for another address alone,
+    /// from before we followed this one: a rescan has yet to find that spend, and it only
+    /// does if the output is credited first.
+    fn find_spent_outputs(database: &D, address: &CachedAddress) -> Vec<OutPoint> {
+        let history: HashMap<Txid, CachedTransaction> = address
+            .transactions
+            .iter()
+            .filter_map(|txid| match database.get_transaction(txid) {
+                Ok(transaction) => Some((*txid, transaction)),
+                Err(error) => {
+                    error!("Could not load transaction {txid} of our history: {error:?}");
+                    None
+                }
+            })
+            .collect();
+
+        let pays_address = |outpoint: &OutPoint| {
+            history
+                .get(&outpoint.txid)
+                .and_then(|funding| funding.tx.output.get(outpoint.vout as usize))
+                .is_some_and(|output| output.script_pubkey == address.script)
+        };
+
+        history
+            .values()
+            .filter(|transaction| transaction.height > 0)
+            .flat_map(|transaction| &transaction.tx.input)
+            .map(|input| input.previous_output)
+            .filter(pays_address)
+            .collect()
     }
 
     /// Derives `count` addresses from `start` on each descriptor and caches them, recording
@@ -631,6 +673,7 @@ where
                     let utxo = address.utxos.remove(idx);
                     self.utxo_index.remove(&utxo);
                 }
+                self.spent_outputs.insert(input.previous_output);
                 changed = true;
             } else {
                 // This transaction is creating a new utxo for this address
@@ -640,8 +683,9 @@ where
                 };
                 // Guard against re-caching the same output (e.g. a block processed by
                 // both forward sync and a rescan), which would duplicate the outpoint
-                // and double-count the balance.
-                if !address.utxos.contains(&utxo) {
+                // and double-count the balance. An output we know to be spent is no longer in
+                // `utxos`, and its spend may not be processed again to take it back out.
+                if !address.utxos.contains(&utxo) && !self.spent_outputs.contains(&utxo) {
                     address.utxos.push(utxo);
                     self.utxo_index.insert(utxo, hash);
                     address.balance += value;
@@ -680,9 +724,17 @@ where
             hash: transaction.compute_txid(),
             position,
         };
-        self.database
-            .save_transaction(&transaction_to_cache)
-            .expect("Database not working");
+        // A confirmed transaction can reach us again as unconfirmed, if a client broadcasts it
+        // once more. Keep what we know about it: its proof, and that it did spend its inputs.
+        let is_known_confirmed = height == 0
+            && self
+                .get_transaction(&transaction_to_cache.hash)
+                .is_some_and(|known| known.height > 0);
+        if !is_known_confirmed {
+            self.database
+                .save_transaction(&transaction_to_cache)
+                .expect("Database not working");
+        }
 
         if let Entry::Vacant(e) = self.address_map.entry(hash) {
             let script = transaction.output[index].script_pubkey.clone();
@@ -1747,6 +1799,187 @@ mod test {
             cache.get_address_history(&old_hash).unwrap().unwrap().len(),
             2
         );
+    }
+
+    /// Funds `script` in one block and spends it in the next, processes both and returns them.
+    fn fund_and_spend<D: AddressCacheDatabase>(
+        cache: &AddressCache<D>,
+        script: &ScriptBuf,
+    ) -> (bitcoin::Block, bitcoin::Block)
+    where
+        WatchOnlyError: From<<D as AddressCacheDatabase>::Error>,
+    {
+        let funding = block_paying(script, 7_000, None);
+        let outpoint = OutPoint {
+            txid: funding.txdata[0].compute_txid(),
+            vout: 0,
+        };
+        let spend = block_paying(&script_at(DESC_B, 0), 6_000, Some(outpoint));
+        cache.block_process(&funding, 1).unwrap();
+        cache.block_process(&spend, 2).unwrap();
+        (funding, spend)
+    }
+
+    fn assert_spent<D: AddressCacheDatabase>(cache: &AddressCache<D>, script: &ScriptBuf)
+    where
+        WatchOnlyError: From<<D as AddressCacheDatabase>::Error>,
+    {
+        let hash = get_spk_hash(script);
+        assert_eq!(cache.get_address_balance(&hash).unwrap(), Some(0));
+        assert!(cache.get_address_utxos(&hash).unwrap().unwrap().is_empty());
+        assert_eq!(cache.get_address_history(&hash).unwrap().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_replaying_a_funding_block_alone_keeps_the_coin_spent() {
+        let ours = script_at(DESC_A, 0);
+        let cache = get_test_cache();
+        cache.cache_address(ours.clone()).unwrap();
+
+        let (funding, spend) = fund_and_spend(&cache, &ours);
+        assert_spent(&cache, &ours);
+
+        // A rescan for another script of the same block doesn't match the spending block
+        cache.block_process(&funding, 1).unwrap();
+        assert_spent(&cache, &ours);
+
+        cache.block_process(&spend, 2).unwrap();
+        assert_spent(&cache, &ours);
+    }
+
+    #[test]
+    fn test_spent_coins_stay_spent_across_a_restart() {
+        let datadir = temp_datadir("spent-outputs");
+        let ours = script_at(DESC_A, 0);
+        let funding = {
+            let cache = AddressCache::new(KvDatabase::new(&datadir).unwrap(), ConsensusMerkle);
+            cache.cache_address(ours.clone()).unwrap();
+            fund_and_spend(&cache, &ours).0
+        };
+
+        let cache = AddressCache::new(KvDatabase::new(&datadir).unwrap(), ConsensusMerkle);
+        cache.block_process(&funding, 1).unwrap();
+        assert_spent(&cache, &ours);
+    }
+
+    #[test]
+    fn test_a_spend_cached_for_another_address_is_still_found_later() {
+        let datadir = temp_datadir("spend-of-later-address");
+        let known = script_at(DESC_A, 0);
+        let later = script_at(DESC_A, 1);
+
+        // `later` is paid along with `known`, and spent back to `known`, before we follow it
+        let mut funding = block_paying(&known, 7_000, None);
+        funding.txdata[0].output.push(TxOut {
+            value: Amount::from_sat(3_000),
+            script_pubkey: later.clone(),
+        });
+        let spend = block_paying(
+            &known,
+            2_000,
+            Some(OutPoint {
+                txid: funding.txdata[0].compute_txid(),
+                vout: 1,
+            }),
+        );
+        {
+            let cache = AddressCache::new(KvDatabase::new(&datadir).unwrap(), ConsensusMerkle);
+            cache.cache_address(known.clone()).unwrap();
+            cache.block_process(&funding, 1).unwrap();
+            cache.block_process(&spend, 2).unwrap();
+        }
+
+        let cache = AddressCache::new(KvDatabase::new(&datadir).unwrap(), ConsensusMerkle);
+        cache.cache_address(later.clone()).unwrap();
+        cache.block_process(&funding, 1).unwrap();
+        cache.block_process(&spend, 2).unwrap();
+
+        assert_spent(&cache, &later);
+        assert_eq!(
+            cache.get_address_balance(&get_spk_hash(&known)).unwrap(),
+            Some(9_000)
+        );
+    }
+
+    #[test]
+    fn test_an_unconfirmed_spend_does_not_block_the_credit() {
+        let datadir = temp_datadir("unconfirmed-spend");
+        let ours = script_at(DESC_A, 0);
+        let hash = get_spk_hash(&ours);
+        let funding = block_paying(&ours, 7_000, None);
+        let spend = block_paying(
+            &ours,
+            6_000,
+            Some(OutPoint {
+                txid: funding.txdata[0].compute_txid(),
+                vout: 0,
+            }),
+        );
+        {
+            let cache = AddressCache::new(KvDatabase::new(&datadir).unwrap(), ConsensusMerkle);
+            cache.cache_address(ours.clone()).unwrap();
+            for block in [&funding, &spend] {
+                cache.cache_mempool_transaction(&block.txdata[0]).unwrap();
+            }
+        }
+
+        // Only the payment confirms
+        let cache = AddressCache::new(KvDatabase::new(&datadir).unwrap(), ConsensusMerkle);
+        cache.block_process(&funding, 1).unwrap();
+        assert_eq!(cache.get_address_balance(&hash).unwrap(), Some(7_000));
+
+        cache.block_process(&spend, 2).unwrap();
+        assert_eq!(cache.get_address_balance(&hash).unwrap(), Some(6_000));
+    }
+
+    #[test]
+    fn test_broadcasting_a_confirmed_spend_again_keeps_it_confirmed() {
+        let datadir = temp_datadir("rebroadcast-spend");
+        let ours = script_at(DESC_A, 0);
+        let hash = get_spk_hash(&ours);
+        let funding = block_paying(&ours, 7_000, None);
+        // Pays the change back to us, so that the mempool caches it
+        let spend = block_paying(
+            &ours,
+            6_000,
+            Some(OutPoint {
+                txid: funding.txdata[0].compute_txid(),
+                vout: 0,
+            }),
+        );
+        let spend_txid = spend.txdata[0].compute_txid();
+        {
+            let cache = AddressCache::new(KvDatabase::new(&datadir).unwrap(), ConsensusMerkle);
+            cache.cache_address(ours.clone()).unwrap();
+            cache.block_process(&funding, 1).unwrap();
+            cache.block_process(&spend, 2).unwrap();
+            cache.cache_mempool_transaction(&spend.txdata[0]).unwrap();
+            assert_eq!(cache.get_height(&spend_txid).unwrap(), Some(2));
+        }
+
+        let cache = AddressCache::new(KvDatabase::new(&datadir).unwrap(), ConsensusMerkle);
+        cache.block_process(&funding, 1).unwrap();
+        assert_eq!(cache.get_address_balance(&hash).unwrap(), Some(6_000));
+    }
+
+    #[test]
+    fn test_a_full_rescan_corrects_a_coin_that_was_credited_again() {
+        let ours = script_at(DESC_A, 0);
+        let cache = get_test_cache();
+        cache.cache_address(ours.clone()).unwrap();
+        let (funding, spend) = fund_and_spend(&cache, &ours);
+
+        // What replaying the funding block alone used to do
+        cache.inner.write().unwrap().spent_outputs.clear();
+        cache.block_process(&funding, 1).unwrap();
+        assert_eq!(
+            cache.get_address_balance(&get_spk_hash(&ours)).unwrap(),
+            Some(7_000)
+        );
+
+        cache.block_process(&funding, 1).unwrap();
+        cache.block_process(&spend, 2).unwrap();
+        assert_spent(&cache, &ours);
     }
 
     #[test]

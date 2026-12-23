@@ -754,7 +754,7 @@ impl<Blockchain: BlockchainInterface + Send + Sync + 'static> ElectrumServer<Blo
                 error!(%error, ?delay, "Electrum script rescan failed; will retry");
                 // The retry scans the whole range again and hands us blocks we already
                 // processed. That is fine only because the wallet ignores transactions and
-                // outputs it has already cached.
+                // outputs it has already cached, including the ones spent since.
                 self.addresses_to_scan.extend(rescan.addresses);
             }
         }
