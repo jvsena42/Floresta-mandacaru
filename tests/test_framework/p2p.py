@@ -465,6 +465,17 @@ class P2PConnection(asyncio.Protocol):
 
         NetworkThread.network_event_loop.call_soon_threadsafe(maybe_write)
 
+    def send_burst(self, message, count):
+        """Send `count` copies of a message at once, after building all of them.
+
+        The lock is held from the first build to the send. On v2, each packet is encrypted with
+        the next value of a counter, so a reply sent by the network thread in between (e.g. a
+        pong) would arrive out of order and make the node close the connection.
+        """
+        with self._send_lock:
+            packets = b"".join(self.build_message(message) for _ in range(count))
+            self.send_raw_message(packets)
+
     def send_version(self):
         """Send version message (to be overridden by subclasses)."""
 

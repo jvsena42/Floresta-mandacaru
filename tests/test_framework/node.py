@@ -207,6 +207,13 @@ class Node:
 
         self.daemon.set_extra_args(value)
 
+    def count_in_log(self, text: str) -> int:
+        """
+        Count the lines of the daemon's log that contain `text`.
+        """
+        with open(self._log_path, encoding="utf-8", errors="replace") as log_file:
+            return sum(text in line for line in log_file)
+
     @staticmethod
     def create_config_rpc_default() -> ConfigRPC:
         """

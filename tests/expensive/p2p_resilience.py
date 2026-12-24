@@ -40,7 +40,6 @@ from test_framework.messages import (
     msg_feefilter,
     msg_sendcmpct,
     msg_cmpctblock,
-    P2PHeaderAndShortIDs,
     msg_getblocktxn,
     msg_blocktxn,
     msg_no_witness_blocktxn,
@@ -54,7 +53,7 @@ from test_framework.messages import (
 )
 from test_framework.util import wait_until
 from test_framework.p2p import P2PInterface
-from test_framework.messages import MAX_PROTOCOL_MESSAGE_LENGTH, MAX_MSG_PER_SECOND
+from test_framework.messages import MAX_MSG_BURST, MAX_PROTOCOL_MESSAGE_LENGTH
 
 
 class TestP2pResilience:
@@ -167,51 +166,29 @@ class TestP2pResilience:
         self.log = setup_logging
         self.node_manager = node_manager
 
-        message_classes = [
-            msg_version(),
+        # Only messages that the node takes without replying, penalizing the peer or closing the
+        # connection, so that nothing but the rate limit can end the flood. They are also small:
+        # on v2, encrypting a flood of larger ones can take longer than the node waits for a pong.
+        messages = [
             msg_verack(),
             msg_addr(),
             msg_addrv2(),
-            msg_sendaddrv2(),
             msg_inv(),
             msg_getdata(),
-            msg_getblocks(),
-            msg_tx(),
             msg_wtxidrelay(),
-            msg_block(),
-            msg_no_witness_block(),
-            msg_getaddr(),
-            msg_ping(),
             msg_pong(),
             msg_mempool(),
-            msg_notfound(),
-            msg_sendheaders(),
-            msg_getheaders(),
-            msg_headers(),
-            msg_merkleblock(),
             msg_filterload(),
             msg_filteradd(data=b"\x00" * 32),
             msg_filterclear(),
-            msg_feefilter(),
             msg_sendcmpct(),
-            msg_cmpctblock(P2PHeaderAndShortIDs()),
             msg_getblocktxn(),
             msg_blocktxn(),
-            msg_no_witness_blocktxn(),
-            msg_getcfilters(),
-            msg_cfilter(),
-            msg_getcfheaders(),
-            msg_cfheaders(),
             msg_getcfcheckpt(),
-            msg_cfcheckpt(),
-            msg_sendtxrcncl(),
         ]
 
-        # Limit to 2 random message types for performance reasons.
-        # Testing all supported message types would cause excessive test duration.
-        # Each message type requires two P2P connections (v1 and v2) and a spam cycle,
-        # so testing all ~37 types would be impractical for CI/CD pipelines.
-        selected = sample(message_classes, k=min(2, len(message_classes)))
+        # Limit to 2 random message types, as each one needs a flood on v1 and another on v2.
+        selected = sample(messages, k=2)
         self.log.info(f"Randomly selected messages: {[m.msgtype for m in selected]}")
 
         for msg in selected:
@@ -270,50 +247,25 @@ class TestP2pResilience:
         self.log.info("Checking disconnection...")
         p2p.wait_for_disconnect()
         wait_until(
-            predicate=lambda: self.floresta_has_peer_count(
-                expected_peer_count=expected_peer_count
-            ),
+            predicate=lambda: self.floresta_has_peer_count(expected_peer_count),
             error_msg="Floresta node did not disconnect as expected",
         )
 
-    def send_spam_p2p_messages(
-        self,
-        p2p_conn: P2PInterface,
-        msg,
-        message_count: int = MAX_MSG_PER_SECOND * 50,
-        check_disconnection: bool = True,
-    ):
+    def send_spam_p2p_messages(self, p2p_conn: P2PInterface, msg):
         """
         Flood a P2P connection with excessive messages to trigger rate limiting.
 
-        Sends a large batch of messages in rapid succession to test the node's
-        rate limiting and spam protection mechanisms. Verifies that the node
-        disconnects the peer when rate limits are exceeded.
+        Sends twice the burst the node accepts, all at once, and verifies that the node
+        disconnects the peer because of the rate limit and not for another reason.
         """
+        limit_log = "is sending us too many messages, disconnecting"
+        previous = self.florestad.count_in_log(limit_log)
+
         start = time.time()
+        p2p_conn.send_burst(msg, MAX_MSG_BURST * 2)
+        self.log.debug(f"Built and queued messages in: {time.time() - start:.2f}s")
 
-        try:
-            # Build all messages first to avoid timing issues with message construction during
-            # sending.
-            messages = [p2p_conn.build_message(msg) for _ in range(message_count)]
-            elapsed = time.time() - start
-            self.log.debug(f"Built messages in: {elapsed:.2f}s")
-            start = time.time()
-            for message in messages:
-                p2p_conn.send_raw_message(message)
-
-        except IOError as e:
-            self.log.debug(f"IOError during message sending: {e}")
-
-        elapsed = time.time() - start
-        self.log.debug(f"Sent messages in: {elapsed:.2f}s")
-
-        if check_disconnection:
-            if p2p_conn.is_connected:
-                time.sleep(1)  # Allow time for potential disconnection to occur
-                assert (
-                    not p2p_conn.is_connected
-                ), "Connection should have closed but is still open"
-            self.log.debug("Connection closed during spam (as expected)")
-        elif not p2p_conn.is_connected:
-            raise RuntimeError("Connection closed unexpectedly")
+        wait_until(
+            predicate=lambda: self.florestad.count_in_log(limit_log) > previous,
+            error_msg="Floresta node did not enforce the message rate limit",
+        )
